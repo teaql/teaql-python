@@ -1,0 +1,235 @@
+{
+  "scope": "Python 0.7.0 published failure versus isolated local source candidate; no publication",
+  "published_runtime_wheel_sha256": "64dfa07435b5412ab1261a118af12b3f34c675660cf49298037230e4f4e9d3e5",
+  "release_revision": "97fef1f0a703f462cf0aa530e55baac1a537d323",
+  "fix_revision": "82d7162750856e7fa17b1090293765049439c2ea",
+  "native_sdk_fingerprints_equal": true,
+  "generated_python_files_fingerprinted": 30,
+  "sdk_files_unchanged_per_run": [
+    24,
+    24
+  ],
+  "runs": {
+    "published": {
+      "status": "FAIL",
+      "observed_at": "2026-12-09T17:48:58.063044+00:00",
+      "receipt_sha256": "98bdc1cc3d4a1ddd83bd9e18fe98bc1d28af900c555178d84c3933fe6f8f0144",
+      "runtime_mode": "published",
+      "error": "Retained native phases failed (diagnostics preserved): capacity",
+      "phases": {
+        "jumps": "PASS",
+        "expiry": "PASS",
+        "capacity": "FAIL",
+        "scope": "PASS",
+        "empty": "PASS",
+        "guards": "PASS",
+        "consistency": "PASS",
+        "restart": "PASS"
+      },
+      "native_processes_attempted": 9,
+      "scratch_removed": true,
+      "negative_oracle": null
+    },
+    "source_candidate": {
+      "status": "PASS",
+      "observed_at": "2026-12-09T17:48:58.153893+00:00",
+      "receipt_sha256": "cb0475bdd316a6fd657b3feb4176c6f96f5d52fd52f831f38867894b92956a35",
+      "runtime_mode": "source-candidate",
+      "error": null,
+      "phases": {
+        "jumps": "PASS",
+        "expiry": "PASS",
+        "capacity": "PASS",
+        "scope": "PASS",
+        "empty": "PASS",
+        "guards": "PASS",
+        "consistency": "PASS",
+        "restart": "PASS"
+      },
+      "native_processes_attempted": 9,
+      "scratch_removed": true,
+      "negative_oracle": {
+        "status": "PASS",
+        "diagnostic": "Retained updated note mismatch",
+        "database_sha256": "3d49308714f2dbdc5b9d258ce8c5dbe8f084b129dc843a275ca52a0ccfc76c02"
+      }
+    }
+  },
+  "red_framework_tests": {
+    "status": "FAIL",
+    "scope": "Owned exact v0.7.0 runtime checkout; actual SQLite count/row paths, injected helper post-provider error controls labeled separately",
+    "source_revision": "97fef1f0a703f462cf0aa530e55baac1a537d323",
+    "commands": [
+      {
+        "step": "venv",
+        "argv": [
+          "/usr/bin/python3",
+          "-m",
+          "venv",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-q22kehbr/venv"
+        ],
+        "exit_code": 0,
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "step": "install",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-q22kehbr/venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--disable-pip-version-check",
+          "--index-url",
+          "https://pypi.org/simple",
+          "-c",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-case-studies/003-order-processing/dependencies.txt",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-python-video-retained",
+          "pytest==8.4.2",
+          "pytest-asyncio==0.26.0"
+        ],
+        "exit_code": 0,
+        "log_sha256": "0afb476aa84d47fc0966423c3d63e9d4fec60f232d392d6296ae665ad7f01221"
+      },
+      {
+        "step": "pytest",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-q22kehbr/venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--basetemp",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-red/sqlite-fixtures",
+          "tests/provider/sqlite/test_retained_count_observation.py"
+        ],
+        "exit_code": 1,
+        "log_sha256": "c2be7f03a9bdd8a3c9cb00343756d12ca60204e5ddd19ffa78546fedf9a96412"
+      }
+    ],
+    "owned_scratch": "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-q22kehbr",
+    "scratch_logical_bytes_removed": 88812831,
+    "original_exit": 1,
+    "scratch_removed": true,
+    "owned_egg_info_removed": true
+  },
+  "green_framework_tests": {
+    "status": "PASS",
+    "scope": "Owned exact v0.7.0 runtime checkout; actual SQLite count/row paths, injected helper post-provider error controls labeled separately",
+    "source_revision": "4be44cf33bbed765d1d2f54301744c3475bf512e",
+    "commands": [
+      {
+        "step": "venv",
+        "argv": [
+          "/usr/bin/python3",
+          "-m",
+          "venv",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-m5v8xcml/venv"
+        ],
+        "exit_code": 0,
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "step": "install",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-m5v8xcml/venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--disable-pip-version-check",
+          "--index-url",
+          "https://pypi.org/simple",
+          "-c",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-case-studies/003-order-processing/dependencies.txt",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-python-video-retained",
+          "pytest==8.4.2",
+          "pytest-asyncio==0.26.0"
+        ],
+        "exit_code": 0,
+        "log_sha256": "08e69d968b9c4f3f0899f9cb08bbdcc486c00ed532940d61bd28a9a0e114da04"
+      },
+      {
+        "step": "pytest",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-m5v8xcml/venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--basetemp",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-green/sqlite-fixtures",
+          "tests/provider/sqlite/test_retained_count_observation.py",
+          "tests/runtime/test_query_list.py",
+          "tests/provider/sqlite/test_smart_list_sqlite.py"
+        ],
+        "exit_code": 0,
+        "log_sha256": "94890552c79f61e0424ac59d24faddf277cf4dce83ddb6e1e6a89d26ae7da4fa"
+      }
+    ],
+    "owned_scratch": "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-m5v8xcml",
+    "scratch_logical_bytes_removed": 88813403,
+    "original_exit": 0,
+    "scratch_removed": true,
+    "owned_egg_info_removed": true
+  },
+  "committed_framework_tests": {
+    "status": "PASS",
+    "scope": "Owned exact v0.7.0 runtime checkout; actual SQLite count/row paths, injected helper post-provider error controls labeled separately",
+    "source_revision": "82d7162750856e7fa17b1090293765049439c2ea",
+    "commands": [
+      {
+        "step": "venv",
+        "argv": [
+          "/usr/bin/python3",
+          "-m",
+          "venv",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-10gjqppg/venv"
+        ],
+        "exit_code": 0,
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "step": "install",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-10gjqppg/venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--disable-pip-version-check",
+          "--index-url",
+          "https://pypi.org/simple",
+          "-c",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-case-studies/003-order-processing/dependencies.txt",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/workspaces/teaql-python-video-retained",
+          "pytest==8.4.2",
+          "pytest-asyncio==0.26.0"
+        ],
+        "exit_code": 0,
+        "log_sha256": "b00ff6ced50e8b58700bd617c888ac59fb18e7572ca7d0de70128c5af85ae946"
+      },
+      {
+        "step": "pytest",
+        "argv": [
+          "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-10gjqppg/venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--basetemp",
+          "/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-committed/sqlite-fixtures",
+          "tests/provider/sqlite/test_retained_count_observation.py",
+          "tests/runtime/test_query_list.py",
+          "tests/provider/sqlite/test_smart_list_sqlite.py"
+        ],
+        "exit_code": 0,
+        "log_sha256": "b3566aa6ad1221e6bbb908cd2a4c66821a17095053a77c2d75f1eb67df0a7321"
+      }
+    ],
+    "owned_scratch": "/home/philip/workspace/align-teaql-cpp/.alignment/teaql-retained-runtime-tests-10gjqppg",
+    "scratch_logical_bytes_removed": 88813403,
+    "original_exit": 0,
+    "scratch_removed": true
+  }
+}
