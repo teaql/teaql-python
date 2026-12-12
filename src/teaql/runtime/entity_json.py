@@ -191,8 +191,13 @@ def _json_value(value, location, pointer, depth):
 
 class EntityJSONSchema:
     """Reusable generated schema; per-object state is only read, never changed."""
-    def __init__(self, entity_type, fields, *, profile=JsonFieldNamingProfile.CAMEL_CASE, max_json_bytes=_MAX_JSON_BYTES):
+    def __init__(self, entity_type, fields, *, profile=JsonFieldNamingProfile.CAMEL_CASE, max_json_bytes=_MAX_JSON_BYTES, ksml_type=None):
         self.entity_type, self.fields = entity_type, tuple(fields)
+        self.ksml_type = ksml_type if ksml_type is not None else "".join(
+            ("_" if i and entity_type[i-1] != "_" and ch.isupper() else "") + ch.lower()
+            for i, ch in enumerate(entity_type))
+        if not isinstance(self.ksml_type, str) or not self.ksml_type:
+            raise ValueError("Expected a KSML object type")
         self.profile = _profile(profile)
         if type(max_json_bytes) is not int or max_json_bytes <= 0:
             raise ValueError("JSON byte limit must be positive")
@@ -213,14 +218,23 @@ class EntityJSONSchema:
             field.canonical_name, field.native_name, field.loaded_name or field.native_name,
             *(profile.render(field.canonical_name) for profile in JsonFieldNamingProfile)))
 
-    def dumps(self, entity, *, profile=None):
-        value = self._encode_entity(entity, self.profile if profile is None else _profile(profile), ObjectLocation(), "", set(), 0)
+    def dumps(self, entity, *, profile=None, mapping=None, many=False, location=None):
+        profile = self.profile if profile is None else _profile(profile)
+        root = ObjectLocation() if location is None else location
+        path = root.instance_path_for(profile)
+        if many:
+            if not isinstance(entity, (tuple, list)):
+                _error(root, "", "Expected a list of entities")
+            value = [self._encode_entity(item, profile, root.index(i), _pointer(path, i), set(), 1, mapping)
+                     for i, item in enumerate(entity)]
+        else:
+            value = self._encode_entity(entity, profile, root, path, set(), 0, mapping)
         text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(text.encode("utf-8")) > self.max_json_bytes:
             _error(ObjectLocation(), "", "JSON byte limit exceeded", "WIRE_JSON_LIMIT")
         return text
 
-    def loads(self, entity_class, text, *, profile=None):
+    def loads(self, entity_class, text, *, profile=None, mapping=None, many=False, location=None):
         if not isinstance(text, (str, bytes, bytearray)) or len(text) > self.max_json_bytes:
             _error(ObjectLocation(), "", "Expected a bounded JSON object", "WIRE_JSON_LIMIT")
         def invalid_constant(_value):
@@ -233,9 +247,17 @@ class EntityJSONSchema:
             raise
         except (ValueError, UnicodeError, RecursionError):
             _error(ObjectLocation(), "", "Invalid JSON document", "WIRE_INVALID_JSON")
-        return self._decode_entity(entity_class, value, self.profile if profile is None else _profile(profile), ObjectLocation(), "", 0)
+        profile = self.profile if profile is None else _profile(profile)
+        root = ObjectLocation() if location is None else location
+        path = root.instance_path_for(profile)
+        if many:
+            if type(value) is not list:
+                _error(root, "", "Expected a list of entities")
+            return [self._decode_entity(entity_class, item, profile, root.index(i), _pointer(path, i), 1, mapping)
+                    for i, item in enumerate(value)]
+        return self._decode_entity(entity_class, value, profile, root, path, 0, mapping)
 
-    def _encode_entity(self, entity, profile, location, pointer, active, depth):
+    def _encode_entity(self, entity, profile, location, pointer, active, depth, mapping):
         if depth > _MAX_DEPTH:
             _error(location, pointer, "JSON depth limit exceeded", "WIRE_JSON_LIMIT")
         if id(entity) in active:
@@ -245,17 +267,21 @@ class EntityJSONSchema:
             _error(location, pointer, "Expected a generated entity with loaded-field state")
         active.add(id(entity))
         try:
-            result = {}
+            result = {} if mapping is None else mapping.write_identity(self, entity, loaded, location, pointer)
             for field in self.fields:
+                if mapping is not None and field.kind in ("id", "version"):
+                    continue
                 if (field.loaded_name or field.native_name) not in loaded:
                     continue
                 wire_name = self._wire(profile).fields[field.canonical_name].wire_name
                 result[wire_name] = self._convert(field, getattr(entity, field.native_name), False, profile,
-                    location.property(field.canonical_name), _pointer(pointer, wire_name), active, depth + 1)
+                    location.property(field.canonical_name), _pointer(pointer, wire_name), active, depth + 1, mapping)
             properties = getattr(entity, "_projection_properties", None)
             if isinstance(properties, ProjectionProperties):
                 for name, value in properties.selected_values().items():
                     child_location, child_pointer = location.property(name), _pointer(pointer, name)
+                    if mapping is not None:
+                        mapping.check_member(name, child_location, child_pointer)
                     if name in self._query_reserved_names():
                         _error(child_location, child_pointer, "Query alias conflicts with the model namespace",
                                "WIRE_QUERY_PROPERTY_COLLISION")
@@ -295,7 +321,7 @@ class EntityJSONSchema:
                     for key, item in sorted(value.items())}
         _error(location, pointer, "Unsupported query-property value")
 
-    def _decode_entity(self, entity_class, value, profile, location, pointer, depth):
+    def _decode_entity(self, entity_class, value, profile, location, pointer, depth, mapping):
         if depth > _MAX_DEPTH:
             _error(location, pointer, "JSON depth limit exceeded", "WIRE_JSON_LIMIT")
         if not isinstance(value, (dict, _ObjectPairs)):
@@ -306,7 +332,11 @@ class EntityJSONSchema:
         fields = {field.canonical_name: field for field in self.fields}
         seen, values = set(), {}
         pairs = value if isinstance(value, _ObjectPairs) else value.items()
+        if mapping is not None:
+            values = mapping.read_identity(self, pairs, names, fields, location, pointer)
         for submitted_name, raw in pairs:
+            if mapping is not None and submitted_name == mapping.member:
+                continue
             canonical = names.get(submitted_name)
             child_location, child_pointer = location.property(canonical or submitted_name), _pointer(pointer, submitted_name)
             if canonical is None:
@@ -316,14 +346,14 @@ class EntityJSONSchema:
             seen.add(canonical)
             field = fields[canonical]
             values[field.loaded_name or field.native_name] = self._convert(field, raw, True, profile,
-                child_location, child_pointer, set(), depth + 1)
+                child_location, child_pointer, set(), depth + 1, mapping)
         hydrate = getattr(entity_class, "_teaql_from_record", None)
         # Generated models have a read-only hydration capability. Handwritten
         # adapters retain their constructor contract; never infer insert intent
         # from the presence or absence of an ID in a JSON document.
         return hydrate(**values) if callable(hydrate) else entity_class(**values)
 
-    def _convert(self, field, value, decoding, profile, location, pointer, active, depth):
+    def _convert(self, field, value, decoding, profile, location, pointer, active, depth, mapping):
         value = _unwrap(value)
         if value is None:
             if field.kind == "many":
@@ -357,14 +387,16 @@ class EntityJSONSchema:
             return _text(value.value, location, pointer)
         entity_class = field.factory()
         if kind == "reference" and not isinstance(value, (dict, _ObjectPairs, entity_class)):
+            if mapping is not None:
+                return mapping.scalar_relation(entity_class._teaql_json_schema, decoding, location, pointer)
             return _integer(value, "reference", decoding, location, pointer)
         schema = entity_class._teaql_json_schema
         def convert_entity(child, child_location, child_pointer):
             if decoding:
-                return schema._decode_entity(entity_class, child, profile, child_location, child_pointer, depth)
+                return schema._decode_entity(entity_class, child, profile, child_location, child_pointer, depth, mapping)
             if not isinstance(child, entity_class):
                 _error(child_location, child_pointer)
-            return schema._encode_entity(child, profile, child_location, child_pointer, active, depth)
+            return schema._encode_entity(child, profile, child_location, child_pointer, active, depth, mapping)
         if kind == "many":
             if not isinstance(value, list) or isinstance(value, _ObjectPairs):
                 _error(location, pointer)

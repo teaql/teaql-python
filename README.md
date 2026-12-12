@@ -293,6 +293,8 @@ final execution report. It is a workflow, not a guarantee of unattended correctn
 
 ## Run the local example
 
+The [order-line editor](examples/order-line-editor/README.md) shows how a client changes a quantity using `_secureDocRef` and receives the saved order line.
+
 Python 3.10+; Python 3.12+ is recommended. Async SQL execution uses the selected provider driver. From a checkout of this repository:
 
 ```bash
