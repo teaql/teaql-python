@@ -23,6 +23,7 @@ from .extensions import (
     RequestPolicyInput, RuntimeTelemetryAdapter, RuntimeTelemetryInput,
     SafeAuditEventSink, SchemaCapability,
 )
+from .object_reference import ObjectIdentity, ObjectReferenceCodec, ObjectReferenceError, ObjectReferenceIdentity
 from .entity_reference import (
     AeadEntityReferenceCodec,
     EntityReferenceClaims,
@@ -76,6 +77,7 @@ __all__ = ["WireFieldMetadata", "WireEntityMetadata", "NormalizedWireInput", "Wi
 
 __all__ += [
     "TransactionOutcomeUnknown",
+    "ObjectIdentity", "ObjectReferenceCodec", "ObjectReferenceError", "ObjectReferenceIdentity",
     "RuntimeLogger", "RuntimeLoggingError",
     "CheckerMessageCatalog", "CheckerPresentationModel", "CheckerPresentation", "CheckerMessageOutput",
     "CheckerMessageRequest", "standard_checker_message_renderer",

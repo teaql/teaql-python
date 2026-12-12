@@ -16,6 +16,7 @@ from .extensions import (
     validate_request_policy, validate_runtime_telemetry,
     validate_safe_audit_sink, validate_schema_capability,
 )
+from .object_reference import ObjectReferenceCodec, ObjectReferenceError, ObjectReferenceIdentity
 from .entity_reference import (
     EntityReferenceClaims,
     EntityReferenceCodec,
@@ -100,7 +101,8 @@ _default_id_set_store = InMemoryIdSetStore()
 
 
 class UserContext:
-    def __init__(self, *, runtime_logger=None, log_name=None, model_names=()):
+    def __init__(self, *, runtime_logger=None, log_name=None, model_names=(), object_reference_codec=None):
+        self._object_reference_codec = object_reference_codec
         from .logging import RuntimeLogger, default_runtime_logger
         self._runtime_logger = runtime_logger if runtime_logger is not None else (
             RuntimeLogger(log_name, model_names=model_names)
@@ -189,6 +191,41 @@ class UserContext:
         if root.entity != expected_type:
             raise ContextRootError("type_mismatch", expected_type, root)
         return root
+
+    @property
+    def object_reference_codec(self) -> Optional[ObjectReferenceCodec]:
+        return self._object_reference_codec
+
+    def with_object_reference_codec(self, codec: Optional[ObjectReferenceCodec]):
+        """Bind the runtime-selected implementation while assembling this context."""
+        self._object_reference_codec = codec
+        return self
+
+    def protect_object_reference(self, object_type: str, identity: ObjectReferenceIdentity) -> str:
+        if self._object_reference_codec is None:
+            raise ObjectReferenceError("REFERENCE_UNAVAILABLE")
+        try:
+            reference = self._object_reference_codec.protect(self, object_type, identity)
+            if not isinstance(reference, str) or not reference:
+                raise ObjectReferenceError("REFERENCE_PROTECT_FAILED")
+            return reference
+        except ObjectReferenceError:
+            raise
+        except Exception:
+            raise ObjectReferenceError("REFERENCE_PROTECT_FAILED") from None
+
+    def restore_object_reference(self, reference: str, expected_type: str) -> ObjectReferenceIdentity:
+        if self._object_reference_codec is None:
+            raise ObjectReferenceError("REFERENCE_UNAVAILABLE")
+        try:
+            identity = self._object_reference_codec.restore(self, reference, expected_type)
+            if identity is None:
+                raise ObjectReferenceError("REFERENCE_RESTORE_FAILED")
+            return identity
+        except ObjectReferenceError:
+            raise
+        except Exception:
+            raise ObjectReferenceError("REFERENCE_RESTORE_FAILED") from None
 
     def with_entity_reference_codec(
         self, codec: EntityReferenceCodec
