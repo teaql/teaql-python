@@ -77,7 +77,17 @@ async def execute_typed_list(context, request: QueryRequest, hydrate: Callable[[
             if root.query.id_set_pagination is not None:
                 row_result = await service.query(context, rows_request)
                 retained, accuracy = context.id_set_count()
-                total = retained if accuracy == 'EXACT' else await count()
+                if accuracy == 'EXACT':
+                    total = retained
+                else:
+                    # The count helper has its own shape and can overwrite the
+                    # Context observation. Preserve the caller's row-page plan,
+                    # including when COUNT fails or returns an invalid value.
+                    plan = context.id_set_plan()
+                    try:
+                        total = await count()
+                    finally:
+                        context.observe_id_set(plan, accuracy, retained)
             else:
                 total = await count()
                 row_result = await service.query(context, rows_request)

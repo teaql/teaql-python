@@ -1,0 +1,171 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+___ test_capacity_observation_survives_exact_count_and_helper_failures[none] ___
+
+tmp_path = PosixPath('/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-red/sqlite-fixtures/test_capacity_observation_surv0')
+fault = 'none'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('fault',['none','helper-error','invalid-count'])
+    async def test_capacity_observation_survives_exact_count_and_helper_failures(tmp_path,fault):
+        descriptor=EntityDescriptor('Order').table_name('orders')
+        descriptor.property(PropertyDescriptor('id',DataType.I64).is_id())
+        descriptor.property(PropertyDescriptor('version',DataType.I64).is_version())
+        schema=SimpleSchemaProvider();schema.register_entity(descriptor)
+        context=RuntimeModule.new().entity(descriptor).into_context()
+        path=tmp_path/'retained-count.sqlite'
+        async with aiosqlite.connect(path) as connection:
+            await connection.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, version INTEGER)')
+            await connection.executemany('INSERT INTO orders VALUES (?,1)',[(1,),(2,),(3,)])
+            await connection.commit()
+        service=SqlDataServiceExecutor(SqliteDialect(),SqliteTransport(str(path)),schema)
+        context.insert_resource('dataService',service);context.set_id_set_store(InMemoryIdSetStore())
+        context.enable_select_sql_log();original_query=service.query;original_error=RuntimeError('injected count-helper error')
+    
+        async def query_with_helper_fault(ctx,request):
+            result=await original_query(ctx,request)
+            # Both rows and COUNT still run on the real provider. Only the helper's
+            # post-provider error/result is injected in the two error-path controls.
+            if request.query.aggregates:
+                if fault=='helper-error':raise original_error
+                if fault=='invalid-count':result.rows[0]['n']=True
+            return result
+    
+        service.query=query_with_helper_fault
+        query=(SelectQuery('Order').project('id','version').order_asc('id').offset(1).limit(1)
+            .optimize_pagination_with_id_set_config('count-observation',300,1).count_field('id','n')
+            .comment('Read one retained-page capacity fallback').purpose('Preserve row-plan evidence across exact count'))
+        try:
+            action=execute_typed_list(context,QueryRequest(query),lambda row:row['id'],
+                count_operation=QueryOperation('named-count','count_as','n'),count_alias='n')
+            if fault=='none':
+                rows=await action
+                assert list(rows)==[2] and rows.total_count==3 and rows.aggregations=={'n':3}
+            elif fault=='helper-error':
+                with pytest.raises(RuntimeError) as caught:await action
+                assert caught.value is original_error
+            else:
+                with pytest.raises(RuntimeError,match='exact list count'):await action
+            assert any('COUNT(' in entry.sql for entry in context.sql_logs()),'Actual independent COUNT must execute'
+>           assert context.id_set_plan()=='ID_SET_FALLBACK_LIMIT_EXCEEDED'
+E           AssertionError: assert 'ID_SET_FALLB...PPORTED_SHAPE' == 'ID_SET_FALLB...IMIT_EXCEEDED'
+E             
+E             - ID_SET_FALLBACK_LIMIT_EXCEEDED
+E             + ID_SET_FALLBACK_UNSUPPORTED_SHAPE
+
+tests/provider/sqlite/test_retained_count_observation.py:62: AssertionError
+----------------------------- Captured stderr call -----------------------------
+TeaQL telemetry: supported, disabled. Enable full masked diagnostics with TEAQL_TELEMETRY_ENABLED=true TEAQL_TELEMETRY_SERVICE_NAME=<application-name> TEAQL_TELEMETRY_OTLP_ENDPOINT=<collector-url>
+_ test_capacity_observation_survives_exact_count_and_helper_failures[helper-error] _
+
+tmp_path = PosixPath('/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-red/sqlite-fixtures/test_capacity_observation_surv1')
+fault = 'helper-error'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('fault',['none','helper-error','invalid-count'])
+    async def test_capacity_observation_survives_exact_count_and_helper_failures(tmp_path,fault):
+        descriptor=EntityDescriptor('Order').table_name('orders')
+        descriptor.property(PropertyDescriptor('id',DataType.I64).is_id())
+        descriptor.property(PropertyDescriptor('version',DataType.I64).is_version())
+        schema=SimpleSchemaProvider();schema.register_entity(descriptor)
+        context=RuntimeModule.new().entity(descriptor).into_context()
+        path=tmp_path/'retained-count.sqlite'
+        async with aiosqlite.connect(path) as connection:
+            await connection.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, version INTEGER)')
+            await connection.executemany('INSERT INTO orders VALUES (?,1)',[(1,),(2,),(3,)])
+            await connection.commit()
+        service=SqlDataServiceExecutor(SqliteDialect(),SqliteTransport(str(path)),schema)
+        context.insert_resource('dataService',service);context.set_id_set_store(InMemoryIdSetStore())
+        context.enable_select_sql_log();original_query=service.query;original_error=RuntimeError('injected count-helper error')
+    
+        async def query_with_helper_fault(ctx,request):
+            result=await original_query(ctx,request)
+            # Both rows and COUNT still run on the real provider. Only the helper's
+            # post-provider error/result is injected in the two error-path controls.
+            if request.query.aggregates:
+                if fault=='helper-error':raise original_error
+                if fault=='invalid-count':result.rows[0]['n']=True
+            return result
+    
+        service.query=query_with_helper_fault
+        query=(SelectQuery('Order').project('id','version').order_asc('id').offset(1).limit(1)
+            .optimize_pagination_with_id_set_config('count-observation',300,1).count_field('id','n')
+            .comment('Read one retained-page capacity fallback').purpose('Preserve row-plan evidence across exact count'))
+        try:
+            action=execute_typed_list(context,QueryRequest(query),lambda row:row['id'],
+                count_operation=QueryOperation('named-count','count_as','n'),count_alias='n')
+            if fault=='none':
+                rows=await action
+                assert list(rows)==[2] and rows.total_count==3 and rows.aggregations=={'n':3}
+            elif fault=='helper-error':
+                with pytest.raises(RuntimeError) as caught:await action
+                assert caught.value is original_error
+            else:
+                with pytest.raises(RuntimeError,match='exact list count'):await action
+            assert any('COUNT(' in entry.sql for entry in context.sql_logs()),'Actual independent COUNT must execute'
+>           assert context.id_set_plan()=='ID_SET_FALLBACK_LIMIT_EXCEEDED'
+E           AssertionError: assert 'ID_SET_FALLB...PPORTED_SHAPE' == 'ID_SET_FALLB...IMIT_EXCEEDED'
+E             
+E             - ID_SET_FALLBACK_LIMIT_EXCEEDED
+E             + ID_SET_FALLBACK_UNSUPPORTED_SHAPE
+
+tests/provider/sqlite/test_retained_count_observation.py:62: AssertionError
+_ test_capacity_observation_survives_exact_count_and_helper_failures[invalid-count] _
+
+tmp_path = PosixPath('/home/philip/workspace/align-teaql-cpp/.alignment/evidence/video-production/runtime-retained-red/sqlite-fixtures/test_capacity_observation_surv2')
+fault = 'invalid-count'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('fault',['none','helper-error','invalid-count'])
+    async def test_capacity_observation_survives_exact_count_and_helper_failures(tmp_path,fault):
+        descriptor=EntityDescriptor('Order').table_name('orders')
+        descriptor.property(PropertyDescriptor('id',DataType.I64).is_id())
+        descriptor.property(PropertyDescriptor('version',DataType.I64).is_version())
+        schema=SimpleSchemaProvider();schema.register_entity(descriptor)
+        context=RuntimeModule.new().entity(descriptor).into_context()
+        path=tmp_path/'retained-count.sqlite'
+        async with aiosqlite.connect(path) as connection:
+            await connection.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, version INTEGER)')
+            await connection.executemany('INSERT INTO orders VALUES (?,1)',[(1,),(2,),(3,)])
+            await connection.commit()
+        service=SqlDataServiceExecutor(SqliteDialect(),SqliteTransport(str(path)),schema)
+        context.insert_resource('dataService',service);context.set_id_set_store(InMemoryIdSetStore())
+        context.enable_select_sql_log();original_query=service.query;original_error=RuntimeError('injected count-helper error')
+    
+        async def query_with_helper_fault(ctx,request):
+            result=await original_query(ctx,request)
+            # Both rows and COUNT still run on the real provider. Only the helper's
+            # post-provider error/result is injected in the two error-path controls.
+            if request.query.aggregates:
+                if fault=='helper-error':raise original_error
+                if fault=='invalid-count':result.rows[0]['n']=True
+            return result
+    
+        service.query=query_with_helper_fault
+        query=(SelectQuery('Order').project('id','version').order_asc('id').offset(1).limit(1)
+            .optimize_pagination_with_id_set_config('count-observation',300,1).count_field('id','n')
+            .comment('Read one retained-page capacity fallback').purpose('Preserve row-plan evidence across exact count'))
+        try:
+            action=execute_typed_list(context,QueryRequest(query),lambda row:row['id'],
+                count_operation=QueryOperation('named-count','count_as','n'),count_alias='n')
+            if fault=='none':
+                rows=await action
+                assert list(rows)==[2] and rows.total_count==3 and rows.aggregations=={'n':3}
+            elif fault=='helper-error':
+                with pytest.raises(RuntimeError) as caught:await action
+                assert caught.value is original_error
+            else:
+                with pytest.raises(RuntimeError,match='exact list count'):await action
+            assert any('COUNT(' in entry.sql for entry in context.sql_logs()),'Actual independent COUNT must execute'
+>           assert context.id_set_plan()=='ID_SET_FALLBACK_LIMIT_EXCEEDED'
+E           AssertionError: assert 'ID_SET_FALLB...PPORTED_SHAPE' == 'ID_SET_FALLB...IMIT_EXCEEDED'
+E             
+E             - ID_SET_FALLBACK_LIMIT_EXCEEDED
+E             + ID_SET_FALLBACK_UNSUPPORTED_SHAPE
+
+tests/provider/sqlite/test_retained_count_observation.py:62: AssertionError
+=========================== short test summary info ============================
+FAILED tests/provider/sqlite/test_retained_count_observation.py::test_capacity_observation_survives_exact_count_and_helper_failures[none]
+FAILED tests/provider/sqlite/test_retained_count_observation.py::test_capacity_observation_survives_exact_count_and_helper_failures[helper-error]
+FAILED tests/provider/sqlite/test_retained_count_observation.py::test_capacity_observation_survives_exact_count_and_helper_failures[invalid-count]
+3 failed in 0.29s
