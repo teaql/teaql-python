@@ -23,7 +23,12 @@ def pending_reference_values(context, descriptor, record):
         if relation.is_many or relation.local_key not in record:
             continue
         value = record[relation.local_key]
-        raw = value.val if isinstance(value, Value) else value
+        def resolve_raw():
+            if isinstance(value, Value):
+                return value.val
+            return value
+
+        raw = resolve_raw()
         candidates = [cls for cls in classes if isinstance(cls, type)
                       and cls.__name__ == relation.target_entity]
         if type(raw) not in candidates or getattr(raw, "id", None) is not None:
@@ -59,8 +64,14 @@ def integral_scalar_results(descriptor, record, location=None, *, pending_refere
         if value.is_null():
             continue
         # No coercion or replacement: the command retains the exact Fix output.
-        integer = value.try_u64() if unsigned else (
-            value.try_i32() if prop._is_int32 or str(kind).lower() == "integer" else value.try_i64())
+        def resolve_integer():
+            if unsigned:
+                return value.try_u64()
+            if prop._is_int32 or str(kind).lower() == 'integer':
+                return value.try_i32()
+            return value.try_i64()
+
+        integer = resolve_integer()
         if prop.name in references and prop.name in pending_references and value.val is pending_references[prop.name]:
             continue
         if integer is None or ((prop.name in references or prop._is_id) and integer < 0):
@@ -81,7 +92,12 @@ def finite_scalar_results(descriptor, record, location=None):
         if prop.name not in record:
             continue  # NotLoaded is not a null or a fabricated scalar value.
         value = record[prop.name]
-        raw = value.val if isinstance(value, Value) else value
+        def resolve_raw():
+            if isinstance(value, Value):
+                return value.val
+            return value
+
+        raw = resolve_raw()
         if raw is None:
             continue  # Required/null checks are owned by the Checker contract.
         try:

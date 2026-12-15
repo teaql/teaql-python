@@ -15,7 +15,12 @@ WARNING_CODES = (LABEL_FALLBACK, GENERIC_RULE, RENDER_FALLBACK)
 
 
 def sanitize(value):
-    return "".join(" " if unicodedata.category(char) in ("Cc", "Cf") or char in "\u2028\u2029" else char for char in value).strip()
+    def clean_character(char):
+        if unicodedata.category(char) in ('Cc', 'Cf') or char in '\u2028\u2029':
+            return ' '
+        return char
+
+    return "".join(clean_character(char) for char in value).strip()
 
 
 def _labels(value):
@@ -77,7 +82,9 @@ class CheckerPresentationModel(_Immutable):
                 raw_field = obj(raw_field)
                 keys(raw_field, ("name", "targetType", "labels", "classifiers", "aliases"))
                 field_name = text(raw_field.get("name"))
-                target = text(raw_field["targetType"]) if "targetType" in raw_field else None
+                target = None
+                if 'targetType' in raw_field:
+                    target = text(raw_field['targetType'])
                 field = _Field(field_name, target, _labels(raw_field.get("labels", {})), _labels(raw_field.get("classifiers", {})))
                 aliases = raw_field.get("aliases", [])
                 if type(aliases) is not list:
@@ -103,7 +110,9 @@ class CheckerPresentationModel(_Immutable):
             entities[name] = entity
         if self._current != other._current:
             invalid()
-        return self if entities == self._entities else CheckerPresentationModel(self.revision + "+" + other.revision, MappingProxyType(entities), self._current)
+        if entities == self._entities:
+            return self
+        return CheckerPresentationModel(self.revision + '+' + other.revision, MappingProxyType(entities), self._current)
 
 
 EMPTY = CheckerPresentationModel("unconfigured", MappingProxyType({}), MappingProxyType({locale: WORDS[locale]["currentObject"] for locale in Locale}))
@@ -137,19 +146,31 @@ class CheckerPresentation(_Immutable):
         unusual, steps = entity is None, []
         for kind, value in location.segments:
             if kind == "property":
-                field = entity.fields.get(value) if entity else None
-                entity = model._entities.get(field.target) if field else None
+                field = None
+                if entity:
+                    field = entity.fields.get(value)
+                entity = None
+                if field:
+                    entity = model._entities.get(field.target)
                 steps.append([value, field, []])
-            elif kind == "index" and type(value) is int and value >= 0:
+                continue
+            if kind == "index" and type(value) is int and value >= 0:
                 if not steps:
                     steps.append([None, None, []])
                     unusual = True
                 steps[-1][2].append(value)
                 unusual = unusual or len(steps[-1][2]) > 1
-            else:
-                invalid()
+                continue
+            invalid()
         unusual = unusual or not steps or bool(steps[-1][2])
-        shape = "deep" if unusual or len(steps) > 2 else "one" if len(steps) == 1 else "two"
+        def resolve_shape():
+            if unusual or len(steps) > 2:
+                return 'deep'
+            if len(steps) == 1:
+                return 'one'
+            return 'two'
+
+        shape = resolve_shape()
         return cls(model, origin, shape, tuple(_Step(identity, field, tuple(indices)) for identity, field, indices in steps))
 
     def relocate(self, location):
@@ -167,22 +188,74 @@ class CheckerPresentation(_Immutable):
         def current():
             return vocabulary(self.model._current, "current object")
         entity = self.model._entities.get(self.origin)
-        root = vocabulary(entity.labels, self.origin) if entity else current()
+        def resolve_root():
+            if entity:
+                return vocabulary(entity.labels, self.origin)
+            return current()
+
+        root = resolve_root()
         def label(step):
-            return vocabulary(step.field.labels if step.field else {}, step.field.name if step.field else step.identity or "current object")
-        leaf = self._steps[-1] if self._steps else None
+            def field_labels():
+                if step.field:
+                    return step.field.labels
+                return {}
+
+            def field_name():
+                if step.field:
+                    return step.field.name
+                return step.identity or 'current object'
+
+            return vocabulary(field_labels(), field_name())
+        leaf = None
+        if self._steps:
+            leaf = self._steps[-1]
         args = {key: arguments[key] for key in ("system", "input", "input_len", "unit") if key in arguments}
-        args["field"] = label(leaf) if leaf and leaf.identity else root
-        owner_count = len(self._steps) - (1 if leaf and leaf.identity and not leaf.indices else 0)
+        def resolve_args_field():
+            if leaf and leaf.identity:
+                return label(leaf)
+            return root
+
+        args["field"] = resolve_args_field()
+        def identity_offset():
+            if leaf and leaf.identity and (not leaf.indices):
+                return 1
+            return 0
+
+        owner_count = len(self._steps) - (identity_offset())
         owners = []
         for step in self._steps[:owner_count]:
-            relation = label(step) if step.identity else root
+            def resolve_relation():
+                if step.identity:
+                    return label(step)
+                return root
+
+            relation = resolve_relation()
             if not step.indices:
                 owners.append(catalog.reference(locale, relation))
-            else:
-                classifier = sanitize(step.field.classifiers.get(locale, "项" if locale in (Locale.CHINESE_SIMPLIFIED, Locale.CHINESE_TRADITIONAL) else "") if step.field else "项" if locale in (Locale.CHINESE_SIMPLIFIED, Locale.CHINESE_TRADITIONAL) else "")
-                for offset, index in enumerate(step.indices):
-                    owners.append(catalog.item(locale, relation if offset == 0 else current(), index, classifier))
-        args["object"] = owners[0] if owners else root
-        args["objectPath"] = catalog.separator(locale).join(owners) if owners else root
+                continue
+            classifier = ''
+            if locale in (Locale.CHINESE_SIMPLIFIED, Locale.CHINESE_TRADITIONAL):
+                classifier = '项'
+            if step.field:
+                classifier = step.field.classifiers.get(locale, classifier)
+            classifier = sanitize(classifier)
+            for offset, index in enumerate(step.indices):
+                def relation_label():
+                    if offset == 0:
+                        return relation
+                    return current()
+
+                owners.append(catalog.item(locale, relation_label(), index, classifier))
+        def resolve_args_object():
+            if owners:
+                return owners[0]
+            return root
+
+        args["object"] = resolve_args_object()
+        def resolve_args_objectPath():
+            if owners:
+                return catalog.separator(locale).join(owners)
+            return root
+
+        args["objectPath"] = resolve_args_objectPath()
         return CheckerMessageOutput(selection.render(args), tuple(sorted(warnings)))

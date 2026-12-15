@@ -48,7 +48,12 @@ class CompiledQuery:
     def __post_init__(self):
         if isinstance(self.params, SQLBindings):
             self.parameter_log_policies = list(self.params.policies)
-            self.sql_origin = 'generated' if self.params.trusted else None
+            def resolve_sql_origin():
+                if self.params.trusted:
+                    return 'generated'
+                return None
+
+            self.sql_origin = resolve_sql_origin()
             self._intent_operands = tuple(self.params._intent_operands)
 
     def sql_with_comment(self) -> str:
@@ -72,8 +77,12 @@ def render_log_sql(sql, params, dialect, literal):
             raise ValueError('SQL bind count mismatch')
         used.add(index)
         return literal(index)
-    scanner = (_replace_numbered_placeholders if dialect == DatabaseKind.PostgreSql
-               else _replace_positional_placeholders)
+    def resolve_scanner():
+        if dialect == DatabaseKind.PostgreSql:
+            return _replace_numbered_placeholders
+        return _replace_positional_placeholders
+
+    scanner = (resolve_scanner())
     rendered = scanner(sql, params, dialect, checked)
     if len(used) != len(params):
         raise ValueError('Unused SQL bindings')
@@ -83,37 +92,71 @@ def _replace_numbered_placeholders(sql: str, params: List[Value], dialect: Datab
     output, index, state = [], 0, "sql"
     while index < len(sql):
         char = sql[index]
-        next_char = sql[index + 1] if index + 1 < len(sql) else ""
-        if state == "sql" and char == "'": output.append(char); state = "single"
-        elif state == "sql" and char == '"': output.append(char); state = "double"
-        elif state == "sql" and char == "-" and next_char == "-": output.extend("--"); index += 1; state = "line"
-        elif state == "sql" and char == "/" and next_char == "*": output.extend("/*"); index += 1; state = "block"
-        elif state == "single":
+        next_char = ''
+        if index + 1 < len(sql):
+            next_char = sql[index + 1]
+        if state == "sql" and char == "'":
+            output.append(char); state = "single"
+            index += 1
+            continue
+        if state == "sql" and char == '"':
+            output.append(char); state = "double"
+            index += 1
+            continue
+        if state == "sql" and char == "-" and next_char == "-":
+            output.extend("--"); index += 1; state = "line"
+            index += 1
+            continue
+        if state == "sql" and char == "/" and next_char == "*":
+            output.extend("/*"); index += 1; state = "block"
+            index += 1
+            continue
+        if state == "single":
             output.append(char)
-            if char == "'" and next_char == "'": output.append("'"); index += 1
-            elif char == "'": state = "sql"
-        elif state == "double":
+            if char == "'" and next_char == "'":
+                output.append("'"); index += 1
+                index += 1
+                continue
+            if char == "'":
+                state = "sql"
+            index += 1
+            continue
+        if state == "double":
             output.append(char)
-            if char == '"' and next_char == '"': output.append('"'); index += 1
-            elif char == '"': state = "sql"
-        elif state == "line":
+            if char == '"' and next_char == '"':
+                output.append('"'); index += 1
+                index += 1
+                continue
+            if char == '"':
+                state = "sql"
+            index += 1
+            continue
+        if state == "line":
             output.append(char)
             if char in "\r\n": state = "sql"
-        elif state == "block":
+            index += 1
+            continue
+        if state == "block":
             output.append(char)
             if char == "*" and next_char == "/": output.append("/"); index += 1; state = "sql"
-        elif char == "$" and next_char.isdigit():
+            index += 1
+            continue
+        if char == "$" and next_char.isdigit():
             end = index + 1
             while end < len(sql) and sql[end].isdigit():
                 end += 1
             parameter_index = int(sql[index + 1:end]) - 1
-            output.append(literal(parameter_index) if literal else
-                          _sql_literal(params[parameter_index], dialect)
-                          if 0 <= parameter_index < len(params) else sql[index:end])
+            def render_parameter():
+                if literal:
+                    return literal(parameter_index)
+                if 0 <= parameter_index < len(params):
+                    return _sql_literal(params[parameter_index], dialect)
+                return sql[index:end]
+
+            output.append(render_parameter())
             index = end
             continue
-        else:
-            output.append(char)
+        output.append(char)
         index += 1
     if literal and state not in ('sql', 'line'):
         raise ValueError('Unclosed SQL token')
@@ -123,49 +166,85 @@ def _replace_positional_placeholders(sql: str, params: List[Value], dialect: Dat
     output, index, parameter_index, state = [], 0, 0, "sql"
     while index < len(sql):
         char = sql[index]
-        next_char = sql[index + 1] if index + 1 < len(sql) else ""
+        next_char = ''
+        if index + 1 < len(sql):
+            next_char = sql[index + 1]
         if state == "sql" and char == "'":
             output.append(char)
             state = "single_quote"
-        elif state == "sql" and char == '"':
+            index += 1
+            continue
+        if state == "sql" and char == '"':
             output.append(char)
             state = "double_quote"
-        elif state == "sql" and char == '`':
+            index += 1
+            continue
+        if state == "sql" and char == '`':
             output.append(char); state = "backtick"
-        elif state == "sql" and char == "-" and next_char == "-":
+            index += 1
+            continue
+        if state == "sql" and char == "-" and next_char == "-":
             output.extend((char, next_char)); index += 1; state = "line_comment"
-        elif state == "sql" and char == "/" and next_char == "*":
+            index += 1
+            continue
+        if state == "sql" and char == "/" and next_char == "*":
             output.extend((char, next_char)); index += 1; state = "block_comment"
-        elif state == "single_quote":
+            index += 1
+            continue
+        if state == "single_quote":
             output.append(char)
             if char == "'" and next_char == "'":
                 output.append("'")
                 index += 1
-            elif char == "'":
+                index += 1
+                continue
+            if char == "'":
                 state = "sql"
-        elif state == "double_quote":
+            index += 1
+            continue
+        if state == "double_quote":
             output.append(char)
             if char == '"' and next_char == '"':
                 output.append('"'); index += 1
-            elif char == '"':
+                index += 1
+                continue
+            if char == '"':
                 state = "sql"
-        elif state == "line_comment":
+            index += 1
+            continue
+        if state == "line_comment":
             output.append(char)
             if char in "\r\n": state = "sql"
-        elif state == "backtick":
+            index += 1
+            continue
+        if state == "backtick":
             output.append(char)
-            if char == '`' and next_char == '`': output.append('`'); index += 1
-            elif char == '`': state = 'sql'
-        elif state == "block_comment":
+            if char == '`' and next_char == '`':
+                output.append('`'); index += 1
+                index += 1
+                continue
+            if char == '`':
+                state = 'sql'
+            index += 1
+            continue
+        if state == "block_comment":
             output.append(char)
             if char == "*" and next_char == "/":
                 output.append("/"); index += 1; state = "sql"
-        elif (char == "?" or (dialect == DatabaseKind.MySql and char == "%" and next_char == "s")) and (literal or parameter_index < len(params)):
-            output.append(literal(parameter_index) if literal else _sql_literal(params[parameter_index], dialect))
+            index += 1
+            continue
+        if (char == "?" or (dialect == DatabaseKind.MySql and char == "%" and next_char == "s")) and (literal or parameter_index < len(params)):
+            def render_parameter():
+                if literal:
+                    return literal(parameter_index)
+                return _sql_literal(params[parameter_index], dialect)
+
+            output.append(render_parameter())
             parameter_index += 1
             if char == "%": index += 1
-        else:
-            output.append(char)
+            index += 1
+            continue
+        output.append(char)
         index += 1
     if literal and state not in ('sql', 'line_comment'):
         raise ValueError('Unclosed SQL token')
@@ -176,11 +255,15 @@ def _sql_literal(value: Value, dialect: DatabaseKind) -> str:
     if raw is None:
         return "NULL"
     if isinstance(raw, bool):
-        return "TRUE" if raw else "FALSE"
+        if raw:
+            return 'TRUE'
+        return 'FALSE'
     if isinstance(raw, Decimal):
         # Match SQLite's exact text bind. An unquoted high-precision literal
         # would be parsed as REAL when replaying diagnostic SQL.
-        return _quote_sql_string(str(raw)) if dialect == DatabaseKind.Sqlite else str(raw)
+        if dialect == DatabaseKind.Sqlite:
+            return _quote_sql_string(str(raw))
+        return str(raw)
     if isinstance(raw, (int, float)):
         return str(raw)
     if isinstance(raw, time):
@@ -200,8 +283,15 @@ def _sql_literal(value: Value, dialect: DatabaseKind) -> str:
         if dialect == DatabaseKind.PostgreSql: return f"TIMESTAMPTZ {_quote_sql_string(text + 'Z')}"
         return f"CAST({_quote_sql_string(text)} AS DATETIME(3))"
     if isinstance(raw, list):
-        items = ", ".join(_sql_literal(item if isinstance(item, Value) else Value.from_any(item), dialect) for item in raw)
-        return f"ARRAY[{items}]" if dialect == DatabaseKind.PostgreSql else f"({items})"
+        def as_value(item):
+            if isinstance(item, Value):
+                return item
+            return Value.from_any(item)
+
+        items = ", ".join(_sql_literal(as_value(item), dialect) for item in raw)
+        if dialect == DatabaseKind.PostgreSql:
+            return f'ARRAY[{items}]'
+        return f'({items})'
     if isinstance(raw, dict):
         return _quote_sql_string(json.dumps(value.to_json_value(), separators=(",", ":"), sort_keys=True))
     return _quote_sql_string(str(raw))

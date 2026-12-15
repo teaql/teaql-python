@@ -22,9 +22,14 @@ def validate_loaded_integrals(rows, descriptor, query=None):
                 result_fields[aggregate.alias] = (properties[aggregate.field], aggregate.function == AggregateFunction.Sum)
         for projection in query.expr_projection:
             expression = projection.expr
-            argument = (expression.args[0] if isinstance(expression, FunctionExpr) and len(expression.args) == 1
-                        and expression.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max)
-                        else expression if isinstance(expression, ColumnExpr) else None)
+            def resolve_argument():
+                if isinstance(expression, FunctionExpr) and len(expression.args) == 1 and (expression.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max)):
+                    return expression.args[0]
+                if isinstance(expression, ColumnExpr):
+                    return expression
+                return None
+
+            argument = (resolve_argument())
             if isinstance(argument, ColumnExpr) and argument.name in properties:
                 result_fields[projection.alias] = (properties[argument.name], isinstance(expression, FunctionExpr)
                                                    and expression.function == ExprFunction.Sum)
@@ -38,13 +43,21 @@ def validate_loaded_integrals(rows, descriptor, query=None):
                 continue
             unsigned = prop.property_type == DataType.U64 or str(prop.property_type).lower() == "u64"
             int32 = (prop._is_int32 or str(prop.property_type).lower() == "integer") and not widened
-            lower, upper = ((0, 2**64 - 1) if unsigned else
-                            (-(2**31), 2**31 - 1) if int32 else (-(2**63), 2**63 - 1))
+            def resolve_lower_upper():
+                if unsigned:
+                    return (0, 2 ** 64 - 1)
+                if int32:
+                    return (-2 ** 31, 2 ** 31 - 1)
+                return (-2 ** 63, 2 ** 63 - 1)
+
+            lower, upper = (resolve_lower_upper())
             if not widened and (prop._is_id or prop.name in references):
                 lower = 0
             value = row[name]
             if type(value) is not int or not lower <= value <= upper:
-                kind = "Integer" if int32 else "Long"
+                kind = 'Long'
+                if int32:
+                    kind = 'Integer'
                 raise ValueError(f"invalid loaded {kind} field {descriptor._name}.{prop.name}")
 
 
@@ -65,9 +78,14 @@ def validate_loaded_floating_point(rows, descriptor, query=None):
                 result_fields[aggregate.alias] = properties[aggregate.field]
         for projection in query.expr_projection:
             expression = projection.expr
-            argument = (expression.args[0] if isinstance(expression, FunctionExpr) and len(expression.args) == 1
-                        and expression.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max, ExprFunction.Avg)
-                        else expression if isinstance(expression, ColumnExpr) else None)
+            def resolve_argument():
+                if isinstance(expression, FunctionExpr) and len(expression.args) == 1 and (expression.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max, ExprFunction.Avg)):
+                    return expression.args[0]
+                if isinstance(expression, ColumnExpr):
+                    return expression
+                return None
+
+            argument = (resolve_argument())
             if isinstance(argument, ColumnExpr) and argument.name in properties:
                 result_fields[projection.alias] = properties[argument.name]
     for prop in properties.values():
@@ -103,9 +121,14 @@ def normalize_loaded_booleans(rows, descriptor, query=None):
                 result_fields[aggregate.alias] = properties[aggregate.field]
         for projection in query.expr_projection:
             expression = projection.expr
-            argument = (expression.args[0] if isinstance(expression, FunctionExpr) and len(expression.args) == 1
-                        and expression.function in (ExprFunction.Min, ExprFunction.Max)
-                        else expression if isinstance(expression, ColumnExpr) else None)
+            def resolve_argument():
+                if isinstance(expression, FunctionExpr) and len(expression.args) == 1 and (expression.function in (ExprFunction.Min, ExprFunction.Max)):
+                    return expression.args[0]
+                if isinstance(expression, ColumnExpr):
+                    return expression
+                return None
+
+            argument = (resolve_argument())
             if isinstance(argument, ColumnExpr) and argument.name in properties:
                 result_fields[projection.alias] = properties[argument.name]
     for prop in properties.values():
@@ -120,5 +143,5 @@ def normalize_loaded_booleans(rows, descriptor, query=None):
                 continue
             if type(value) is int and value in (0, 1):
                 row[name] = bool(value)
-            else:
-                raise ValueError(f"invalid loaded Boolean field {descriptor._name}.{prop.name}")
+                continue
+            raise ValueError(f"invalid loaded Boolean field {descriptor._name}.{prop.name}")

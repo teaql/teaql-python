@@ -55,17 +55,27 @@ class _GeneratedGraphPreparation:
         classes = self.session.context.get_resource('entity_classes') or ()
         result = {}
         for field, value in values.items():
-            raw = value.val if isinstance(value, Value) else value
-            if field in relations and any(type(raw) is cls and cls.__name__ == relations[field]
-                                          for cls in classes if isinstance(cls, type)):
+            def resolve_raw():
+                if isinstance(value, Value):
+                    return value.val
+                return value
+
+            raw = resolve_raw()
+            if (field in relations and any(type(raw) is cls and cls.__name__ == relations[field]
+                                                      for cls in classes if isinstance(cls, type))):
                 result[field] = _Reference(raw)
-            else:
-                result[field] = deepcopy(value)
+                continue
+            result[field] = deepcopy(value)
         return result
 
     @staticmethod
     def _resolve(values):
-        return {name: value.value() if isinstance(value, _Reference) else deepcopy(value)
+        def snapshot_value(value):
+            if isinstance(value, _Reference):
+                return value.value()
+            return deepcopy(value)
+
+        return {name: snapshot_value(value)
                 for name, value in values.items()}
 
     @staticmethod
@@ -87,8 +97,18 @@ class _GeneratedGraphPreparation:
                 except CheckException:
                     return False
             # Business-ID wrappers are immutable str subclasses.
-            left = value.val if isinstance(value, Value) else value
-            right = other.val if isinstance(other, Value) else other
+            def resolve_left():
+                if isinstance(value, Value):
+                    return value.val
+                return value
+
+            left = resolve_left()
+            def resolve_right():
+                if isinstance(other, Value):
+                    return other.val
+                return other
+
+            right = resolve_right()
             if (isinstance(left, str) and type(left) is type(right) and left == right
                     and type(value) is type(other)
                     and getattr(value, '_type_hint', None) == getattr(other, '_type_hint', None)):
@@ -178,7 +198,12 @@ class _GeneratedGraphPreparation:
                     or original.expected_version_val != rebuilt.expected_version_val
                     or not self._same(original.old_values or {}, rebuilt.old_values or {})):
                 _changed(original.entity)
-        allowed = entry['deferred'] if isinstance(original, InsertCommand) else frozenset()
+        def resolve_allowed():
+            if isinstance(original, InsertCommand):
+                return entry['deferred']
+            return frozenset()
+
+        allowed = resolve_allowed()
         if isinstance(original, InsertCommand) and entry['initial_id'] is None:
             allowed = allowed | {'id'}
         for baseline, live in [(entry['carrier'], entity._teaql_scalar_payload()),

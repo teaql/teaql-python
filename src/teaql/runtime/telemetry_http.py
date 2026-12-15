@@ -57,24 +57,43 @@ def _validate_wire(data, inner=False):
     while offset < len(data):
         tag, offset = _varint(data, offset)
         field, wire = tag >> 3, tag & 7
-        if not 0 < field < 2**29 or (field == 1 and wire != (0 if inner else 2)) or (inner and field == 2 and wire != 2):
+        def expected_wire():
+            if inner:
+                return 0
+            return 2
+
+        if not 0 < field < 2**29 or (field == 1 and wire != (expected_wire())) or (inner and field == 2 and wire != 2):
             raise ValueError('invalid-response')
-        if wire == 0:
-            _, offset = _varint(data, offset)
-        elif wire in (1, 5):
-            offset += 8 if wire == 1 else 4
-        elif wire == 2:
-            size, offset = _varint(data, offset)
-            end = offset + size
-            if end > len(data):
-                raise ValueError('invalid-response')
-            if field == 1 and not inner:
-                _validate_wire(data[offset:end], True)
-            elif field == 2 and inner:
-                data[offset:end].decode('utf-8', 'strict')
-            offset = end
-        else:
+        def read_field(offset):
+            if wire == 0:
+                _, offset = _varint(data, offset)
+                return offset
+            if wire in (1, 5):
+                def field_width():
+                    if wire == 1:
+                        return 8
+                    return 4
+
+                offset += field_width()
+                return offset
+            if wire == 2:
+                size, offset = _varint(data, offset)
+                end = offset + size
+                if end > len(data):
+                    raise ValueError('invalid-response')
+                def validate_field():
+                    if field == 1 and not inner:
+                        _validate_wire(data[offset:end], True)
+                        return
+                    if field == 2 and inner:
+                        data[offset:end].decode('utf-8', 'strict')
+
+                validate_field()
+                offset = end
+                return offset
             raise ValueError('invalid-response')
+
+        offset = read_field(offset)
         if offset > len(data):
             raise ValueError('invalid-response')
 
@@ -90,7 +109,14 @@ def _acknowledgement(data, signal, submitted):
     rejected = getattr(response.partial_success, field)
     if rejected < 0 or rejected > submitted:
         raise ValueError('invalid-response')
-    return rejected, ('partial_success' if rejected else 'warning' if response.partial_success.error_message else None)
+    def response_status():
+        if rejected:
+            return 'partial_success'
+        if response.partial_success.error_message:
+            return 'warning'
+        return None
+
+    return rejected, (response_status())
 
 
 class _Deadline:
@@ -152,11 +178,15 @@ class HttpExporter(MetricExporter):
         encoder = {'traces': encode_spans, 'metrics': encode_metrics, 'logs': encode_logs}[self.signal]
         try:
             payload = encoder(batch)
-            submitted = (sum(len(getattr(metric, metric.WhichOneof('data')).data_points)
-                for resource in payload.resource_metrics for scope in resource.scope_metrics
-                for metric in scope.metrics if metric.WhichOneof('data'))
-                if self.signal == 'metrics' else len(batch))
-            seconds = min(3, timeout_millis / 1000) if timeout_millis is not None else 3
+            def resolve_submitted():
+                if self.signal == 'metrics':
+                    return sum((len(getattr(metric, metric.WhichOneof('data')).data_points) for resource in payload.resource_metrics for scope in resource.scope_metrics for metric in scope.metrics if metric.WhichOneof('data')))
+                return len(batch)
+
+            submitted = (resolve_submitted())
+            seconds = 3
+            if timeout_millis is not None:
+                seconds = min(3, timeout_millis / 1000)
             if seconds <= 0:
                 return result.FAILURE
             with self._lock:
@@ -224,7 +254,12 @@ class _Attempt:
         connection = None
         try:
             uri = urlsplit(self.endpoint)
-            connection_type = http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection
+            def resolve_connection_type():
+                if uri.scheme == 'https':
+                    return http.client.HTTPSConnection
+                return http.client.HTTPConnection
+
+            connection_type = resolve_connection_type()
             connection = connection_type(uri.hostname, uri.port, timeout=self.seconds)
             connection.set_debuglevel(0)
             self.deadline.attach(connection)

@@ -32,16 +32,19 @@ class ExportQueue:
         reason = None
         with self.condition:
             self.offered += 1
-            if self.closed:
-                self.post_shutdown += 1
-                reason = 'shutdown'
-            elif len(self.pending) >= self.capacity:
-                self.overflow += 1
-                reason = 'queue_overflow'
-            elif id(record) in self.pending:
-                self.handoff_failed += 1
-                reason = 'handoff_failure'
-            else:
+            def admit(reason):
+                if self.closed:
+                    self.post_shutdown += 1
+                    reason = 'shutdown'
+                    return reason
+                if len(self.pending) >= self.capacity:
+                    self.overflow += 1
+                    reason = 'queue_overflow'
+                    return reason
+                if id(record) in self.pending:
+                    self.handoff_failed += 1
+                    reason = 'handoff_failure'
+                    return reason
                 key = id(record)
                 admission = _Admission(record)
                 self.pending[key] = admission
@@ -56,6 +59,9 @@ class ExportQueue:
                     self.handoff_failed += 1
                     reason = 'handoff_failure'
                 self.condition.notify_all()
+                return reason
+
+            reason = admit(reason)
         if reason:
             self._lost(1, reason)
 

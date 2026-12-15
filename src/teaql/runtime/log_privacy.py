@@ -16,7 +16,9 @@ DEBUG_LABEL = "-- TeaQL DEBUG PLAINTEXT; EXPLICIT OPT-IN\n"
 
 
 def label_debug_sql(sql):
-    return sql if not sql or sql.startswith(DEBUG_LABEL) else DEBUG_LABEL + sql
+    if not sql or sql.startswith(DEBUG_LABEL):
+        return sql
+    return DEBUG_LABEL + sql
 
 
 @lru_cache(maxsize=1)
@@ -58,14 +60,18 @@ def value_strings(value):
         return [s for v in value.values() for s in value_strings(v)]
     if isinstance(value, (tuple, list)):
         return [s for v in value for s in value_strings(v)]
-    return [] if value is None or value == "" else [str(value)]
+    if value is None or value == '':
+        return []
+    return [str(value)]
 
 
 def scrub(value, secrets, hide_all=False):
     """Copy annotations, removing known values even when embedded in intent."""
     if isinstance(value, str):
         if hide_all:
-            return REDACTED if value else value
+            if value:
+                return REDACTED
+            return value
         for secret in sorted(set(secrets), key=len, reverse=True):
             value = value.replace(secret, REDACTED)
         return value
@@ -106,10 +112,17 @@ def _binding_policies(source):
     credentials = credential_name(source.sql) and (source.sql_origin != 'generated' or not valid)
     policies = []
     for index, value in enumerate(source.params):
-        policy = supplied[index] if valid else 'unknown'
+        policy = 'unknown'
+        if valid:
+            policy = supplied[index]
         if credentials or payload_has_credentials(value):
             policy = 'credential'
-        policies.append(policy if policy in ('plain', 'masked', 'credential') else 'unknown')
+        def normalize_policy():
+            if policy in ('plain', 'masked', 'credential'):
+                return policy
+            return 'unknown'
+
+        policies.append(normalize_policy())
     return policies
 
 
@@ -119,7 +132,9 @@ def _is_masked(policy, allow):
 
 def field_log_policy(entity, name):
     """One classification for SQL binds and invocation-owned intent snapshots."""
-    prop = entity.property_by_name(name) if entity else None
+    prop = None
+    if entity:
+        prop = entity.property_by_name(name)
     if credential_name(name) or (prop and credential_name(prop.column_name_val)):
         return 'credential'
     if entity is None or not entity.audit_mask_fields_declared:
@@ -155,8 +170,9 @@ class _MutationIntentPrivacy:
         bindings = []
         for values in (getattr(data, 'values', {}), getattr(data, 'old_values', None) or {}):
             for name, value in values.items():
-                policy = ('credential' if payload_has_credentials(value)
-                          else field_log_policy(descriptor, name))
+                policy = 'credential'
+                if not (payload_has_credentials(value)):
+                    policy = field_log_policy(descriptor, name)
                 bindings.extend((policy, text) for text in value_strings(value))
         bindings.extend(('unknown', text) for text in value_strings(getattr(data, 'id', None)))
         return cls(tuple(bindings))
@@ -164,7 +180,12 @@ class _MutationIntentPrivacy:
 
 def sql_log_projection(entry, *, _intent_source=None, _intent_values=(), _intent_privacy=None, _allow_plaintext=None):
     """Source bindings are call-local runtime plumbing, never stored on a log entry."""
-    allow = (plaintext_enabled() if _allow_plaintext is None else _allow_plaintext) and entry.log_mode != 'masked'
+    def allow_plaintext():
+        if _allow_plaintext is None:
+            return plaintext_enabled()
+        return _allow_plaintext
+
+    allow = (allow_plaintext()) and entry.log_mode != 'masked'
     prior = _projections.get(id(entry))
     # Log entries are mutable: reuse only an unchanged projection. Weak references
     # keep this idempotence bookkeeping from retaining a long-running log history.
@@ -175,7 +196,9 @@ def sql_log_projection(entry, *, _intent_source=None, _intent_values=(), _intent
         if prior[3] is not None:
             return _remember_projection(deepcopy(prior[3]), False)
     projected = _project_with_policy(entry, allow, _intent_source, _intent_values, _intent_privacy)
-    alternative = _project_with_policy(entry, False, _intent_source, _intent_values, _intent_privacy) if allow else None
+    alternative = None
+    if allow:
+        alternative = _project_with_policy(entry, False, _intent_source, _intent_values, _intent_privacy)
     return _remember_projection(projected, allow, alternative)
 
 
@@ -191,8 +214,14 @@ def _project_with_policy(entry, allow, intent_source, intent_values, intent_priv
         entry.sql_origin != 'generated' or supplied is None or not valid)
     policies = _binding_policies(entry)
     masked = [_is_masked(policy, allow) for policy in policies]
-    safe_values = [(_business_mask(value) if policies[index] == 'masked' else REDACTED)
-                   if masked[index] else deepcopy(value) for index, value in enumerate(entry.params)]
+    def project_parameter(index, value):
+        if masked[index]:
+            if policies[index] == 'masked':
+                return _business_mask(value)
+            return REDACTED
+        return deepcopy(value)
+
+    safe_values = [project_parameter(index, value) for index, value in enumerate(entry.params)]
     secrets = [text for index, value in enumerate(entry.params) if masked[index]
                for text in value_strings(value)]
     if intent_source is not None:
@@ -210,34 +239,79 @@ def _project_with_policy(entry, allow, intent_source, intent_values, intent_priv
     bare = re.sub(r'\$[0-9]+', '?', entry.sql)
     unsafe = ((not allow or credentials) and entry.sql_origin != 'generated' and
               bool(re.search(r"['\"`$]|--|/\*|\b\d+\b|:[A-Za-z_]", bare)))
-    reason = 'untrusted-literal-sql' if unsafe else 'policy-count-mismatch' if not valid else None
+    def resolve_reason():
+        if unsafe:
+            return 'untrusted-literal-sql'
+        if not valid:
+            return 'policy-count-mismatch'
+        return None
+
+    reason = resolve_reason()
     rendered = SQL_REDACTED
-    kind = entry.database_kind or (DatabaseKind.PostgreSql if re.search(r'\$[0-9]+', entry.sql)
-                                  else DatabaseKind.MySql if '%s' in entry.sql else DatabaseKind.Sqlite)
+    def infer_dialect():
+        if re.search('\\$[0-9]+', entry.sql):
+            return DatabaseKind.PostgreSql
+        if '%s' in entry.sql:
+            return DatabaseKind.MySql
+        return DatabaseKind.Sqlite
+
+    kind = entry.database_kind or (infer_dialect())
     if reason is None:
         try:
             def literal(index):
                 value = safe_values[index]
-                value = value if isinstance(value, Value) else Value.from_any(value)
-                return _sql_literal(value, kind) + (' /* masked */' if masked[index] else '')
+                def resolve_value():
+                    if isinstance(value, Value):
+                        return value
+                    return Value.from_any(value)
+
+                value = resolve_value()
+                def mask_suffix():
+                    if masked[index]:
+                        return ' /* masked */'
+                    return ''
+
+                return _sql_literal(value, kind) + (mask_suffix())
             rendered = render_log_sql(entry.sql, safe_values, kind, literal)
-            prefix = (('-- TeaQL DEBUG PLAINTEXT; EXPLICIT OPT-IN; PARTIALLY MASKED; NOT REPLAYABLE\n'
-                       if any(masked) else DEBUG_LABEL) if allow else '-- TeaQL MASKED; NOT REPLAYABLE\n')
+            def resolve_prefix():
+                if allow:
+                    if any(masked):
+                        return '-- TeaQL DEBUG PLAINTEXT; EXPLICIT OPT-IN; PARTIALLY MASKED; NOT REPLAYABLE\n'
+                    return DEBUG_LABEL
+                return '-- TeaQL MASKED; NOT REPLAYABLE\n'
+
+            prefix = (resolve_prefix())
             rendered = prefix + rendered
         except Exception:
             # Renderer failures must not echo source SQL, values, or exception text.
             rendered = SQL_REDACTED
             reason = 'unsupported-or-mismatched-bindings'
-    projected = replace(entry, sql=SQL_REDACTED if unsafe else entry.sql
-                        if entry.sql_origin == 'generated' else scrub(entry.sql, secrets),
+    def visible_sql():
+        if unsafe:
+            return SQL_REDACTED
+        if entry.sql_origin == 'generated':
+            return entry.sql
+        return scrub(entry.sql, secrets)
+
+    def log_mode():
+        if allow:
+            return 'debug-plaintext'
+        return 'masked'
+
+    def result_summary():
+        if entry.result_count is not None:
+            return f'{entry.result_count} rows returned'
+        if entry.affected_rows is not None:
+            return f'{entry.affected_rows} rows affected'
+        return scrub(entry.result_summary, secrets, hide_all=unknown_debug_intent)
+
+    projected = replace(entry, sql=visible_sql(),
                         params=safe_values, parameter_log_policies=policies, masked_parameters=masked,
                         debug_sql=rendered, pretty_sql=rendered, omission_reason=reason,
-                        log_mode='debug-plaintext' if allow else 'masked',
+                        log_mode=log_mode(),
                         comment=intent(entry.comment), purpose=intent(entry.purpose),
                         audit_reason=intent(entry.audit_reason),
-                        result_summary=(f'{entry.result_count} rows returned' if entry.result_count is not None
-                            else f'{entry.affected_rows} rows affected' if entry.affected_rows is not None
-                            else scrub(entry.result_summary, secrets, hide_all=unknown_debug_intent)),
+                        result_summary=(result_summary()),
                         trace_path=intent(entry.trace_path),
                         trace_chain=intent(entry.trace_chain),
                         mutation_lineage=intent(entry.mutation_lineage))

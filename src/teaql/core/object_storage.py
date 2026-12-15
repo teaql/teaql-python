@@ -123,7 +123,12 @@ class ReadUrlOptions:
     def content_disposition(self):
         if self.disposition is None:
             return None
-        return self.disposition + (f'; filename="{self.filename}"' if self.filename is not None else "")
+        def filename_parameter():
+            if self.filename is not None:
+                return f'; filename="{self.filename}"'
+            return ''
+
+        return self.disposition + (filename_parameter())
 
     def __repr__(self):
         return "ReadUrlOptions[details=masked]"

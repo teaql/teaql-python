@@ -41,8 +41,13 @@ class EntityJSONError(WireInputError):
         self.location = location
 
     def to_wire(self):
+        def segment_key(kind):
+            if kind == 'property':
+                return 'name'
+            return 'index'
+
         return {"code": self.code, "location": [
-            {"kind": kind, "name" if kind == "property" else "index": value}
+            {"kind": kind, segment_key(kind): value}
             for kind, value in self.location.segments],
             "instancePath": self.instance_path, "message": str(self)}
 
@@ -81,7 +86,9 @@ def _profile(value):
 
 
 def _unwrap(value):
-    return value.val if isinstance(value, Value) else value
+    if isinstance(value, Value):
+        return value.val
+    return value
 
 
 def _text(value, location, pointer):
@@ -101,11 +108,19 @@ def _integer(value, kind, decoding, location, pointer):
         value = int(value)
     if type(value) is not int:
         _error(location, pointer)
-    lower, upper = (-(2**31), 2**31 - 1) if kind == "integer" else (
-        (0, 2**64 - 1) if kind in ("id", "reference") else (-(2**63), 2**63 - 1))
+    def resolve_lower_upper():
+        if kind == 'integer':
+            return (-2 ** 31, 2 ** 31 - 1)
+        if kind in ('id', 'reference'):
+            return (0, 2 ** 64 - 1)
+        return (-2 ** 63, 2 ** 63 - 1)
+
+    lower, upper = resolve_lower_upper()
     if not lower <= value <= upper:
         _error(location, pointer, "Integer is outside the declared model range", "WIRE_INTEGER_RANGE")
-    return value if decoding or kind == "integer" else str(value)
+    if decoding or kind == 'integer':
+        return value
+    return str(value)
 
 
 def _decimal(value, decoding, location, pointer):
@@ -142,11 +157,15 @@ def _temporal(value, kind, decoding, location, pointer):
         if kind == "date":
             if type(value) is not date:
                 _error(location, pointer)
-            return value if decoding else value.isoformat()
+            if decoding:
+                return value
+            return value.isoformat()
         if kind == "time":
             if type(value) is not time or value.utcoffset() is not None:
                 _error(location, pointer)
-            return value if decoding else value.isoformat()
+            if decoding:
+                return value
+            return value.isoformat()
         if isinstance(value, Timestamp):
             value = _EPOCH + timedelta(milliseconds=value.millis)
         if not isinstance(value, datetime) or value.utcoffset() is None:
@@ -154,7 +173,9 @@ def _temporal(value, kind, decoding, location, pointer):
         if value.microsecond % 1000:
             _error(location, pointer, "DateTime requires millisecond resolution", "WIRE_TEMPORAL_PRECISION")
         value = value.astimezone(timezone.utc)
-        return value if decoding else value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        if decoding:
+            return value
+        return value.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     except EntityJSONError:
         raise
     except (ValueError, OverflowError):
@@ -175,7 +196,12 @@ def _json_value(value, location, pointer, depth):
         return value
     if isinstance(value, (dict, _ObjectPairs)):
         result = {}
-        pairs = value if isinstance(value, _ObjectPairs) else value.items()
+        def resolve_pairs():
+            if isinstance(value, _ObjectPairs):
+                return value
+            return value.items()
+
+        pairs = resolve_pairs()
         for key, child in pairs:
             _text(key, location, pointer)
             child_location, child_pointer = location.property(key), _pointer(pointer, key)
@@ -193,9 +219,17 @@ class EntityJSONSchema:
     """Reusable generated schema; per-object state is only read, never changed."""
     def __init__(self, entity_type, fields, *, profile=JsonFieldNamingProfile.CAMEL_CASE, max_json_bytes=_MAX_JSON_BYTES, ksml_type=None):
         self.entity_type, self.fields = entity_type, tuple(fields)
-        self.ksml_type = ksml_type if ksml_type is not None else "".join(
-            ("_" if i and entity_type[i-1] != "_" and ch.isupper() else "") + ch.lower()
-            for i, ch in enumerate(entity_type))
+        def resolve_ksml_type():
+            if ksml_type is not None:
+                return ksml_type
+            parts = []
+            for i, ch in enumerate(entity_type):
+                if i and entity_type[i - 1] != '_' and ch.isupper():
+                    parts.append('_')
+                parts.append(ch.lower())
+            return ''.join(parts)
+
+        self.ksml_type = resolve_ksml_type()
         if not isinstance(self.ksml_type, str) or not self.ksml_type:
             raise ValueError("Expected a KSML object type")
         self.profile = _profile(profile)
@@ -219,16 +253,29 @@ class EntityJSONSchema:
             *(profile.render(field.canonical_name) for profile in JsonFieldNamingProfile)))
 
     def dumps(self, entity, *, profile=None, mapping=None, many=False, location=None):
-        profile = self.profile if profile is None else _profile(profile)
-        root = ObjectLocation() if location is None else location
+        def resolve_profile():
+            if profile is None:
+                return self.profile
+            return _profile(profile)
+
+        profile = resolve_profile()
+        def resolve_root():
+            if location is None:
+                return ObjectLocation()
+            return location
+
+        root = resolve_root()
         path = root.instance_path_for(profile)
-        if many:
-            if not isinstance(entity, (tuple, list)):
-                _error(root, "", "Expected a list of entities")
-            value = [self._encode_entity(item, profile, root.index(i), _pointer(path, i), set(), 1, mapping)
-                     for i, item in enumerate(entity)]
-        else:
-            value = self._encode_entity(entity, profile, root, path, set(), 0, mapping)
+        def encode_relation():
+            if many:
+                if not isinstance(entity, (tuple, list)):
+                    _error(root, "", "Expected a list of entities")
+                value = [self._encode_entity(item, profile, root.index(i), _pointer(path, i), set(), 1, mapping)
+                         for i, item in enumerate(entity)]
+                return value
+            return self._encode_entity(entity, profile, root, path, set(), 0, mapping)
+
+        value = encode_relation()
         text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(text.encode("utf-8")) > self.max_json_bytes:
             _error(ObjectLocation(), "", "JSON byte limit exceeded", "WIRE_JSON_LIMIT")
@@ -247,8 +294,18 @@ class EntityJSONSchema:
             raise
         except (ValueError, UnicodeError, RecursionError):
             _error(ObjectLocation(), "", "Invalid JSON document", "WIRE_INVALID_JSON")
-        profile = self.profile if profile is None else _profile(profile)
-        root = ObjectLocation() if location is None else location
+        def resolve_profile():
+            if profile is None:
+                return self.profile
+            return _profile(profile)
+
+        profile = resolve_profile()
+        def resolve_root():
+            if location is None:
+                return ObjectLocation()
+            return location
+
+        root = resolve_root()
         path = root.instance_path_for(profile)
         if many:
             if type(value) is not list:
@@ -267,7 +324,12 @@ class EntityJSONSchema:
             _error(location, pointer, "Expected a generated entity with loaded-field state")
         active.add(id(entity))
         try:
-            result = {} if mapping is None else mapping.write_identity(self, entity, loaded, location, pointer)
+            def resolve_result():
+                if mapping is None:
+                    return {}
+                return mapping.write_identity(self, entity, loaded, location, pointer)
+
+            result = resolve_result()
             for field in self.fields:
                 if mapping is not None and field.kind in ("id", "version"):
                     continue
@@ -299,7 +361,9 @@ class EntityJSONSchema:
         if type(value) is int:
             if not -(2**63) <= value < 2**64:
                 _error(location, pointer, "Query integer exceeds the native exact range", "WIRE_INTEGER_RANGE")
-            return value if abs(value) <= 2**53 - 1 else str(value)
+            if abs(value) <= 2 ** 53 - 1:
+                return value
+            return str(value)
         if isinstance(value, Decimal):
             return _decimal(value, False, location, pointer)
         if type(value) is float:
@@ -331,7 +395,12 @@ class EntityJSONSchema:
             for name in (field.wire_name, *field.aliases)}
         fields = {field.canonical_name: field for field in self.fields}
         seen, values = set(), {}
-        pairs = value if isinstance(value, _ObjectPairs) else value.items()
+        def resolve_pairs():
+            if isinstance(value, _ObjectPairs):
+                return value
+            return value.items()
+
+        pairs = resolve_pairs()
         if mapping is not None:
             values = mapping.read_identity(self, pairs, names, fields, location, pointer)
         for submitted_name, raw in pairs:
@@ -351,7 +420,9 @@ class EntityJSONSchema:
         # Generated models have a read-only hydration capability. Handwritten
         # adapters retain their constructor contract; never infer insert intent
         # from the presence or absence of an ID in a JSON document.
-        return hydrate(**values) if callable(hydrate) else entity_class(**values)
+        if callable(hydrate):
+            return hydrate(**values)
+        return entity_class(**values)
 
     def _convert(self, field, value, decoding, profile, location, pointer, active, depth, mapping):
         value = _unwrap(value)

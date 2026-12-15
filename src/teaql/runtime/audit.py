@@ -42,7 +42,9 @@ class RawAuditEvent:
         secrets = []
         fields = []
         for change in self.changes:
-            value = None if change.new_value is None else str(getattr(change.new_value, "val", change.new_value))
+            value = None
+            if not (change.new_value is None):
+                value = str(getattr(change.new_value, 'val', change.new_value))
             credential = (credential_name(change.field)
                           or payload_has_credentials(change.new_value)
                           or payload_has_credentials(change.old_value))
@@ -51,10 +53,20 @@ class RawAuditEvent:
                 secrets.extend(value_strings(change.old_value))
                 secrets.extend(value_strings(change.new_value))
             if value is not None and masked:
-                value = REDACTED if credential else _mask(value)
+                def resolve_value():
+                    if credential:
+                        return REDACTED
+                    return _mask(value)
+
+                value = resolve_value()
             truncated = value is not None and max_length is not None and len(value) > max_length
             if truncated:
-                value = "*" * max_length if max_length <= 3 else value[:max_length - 3] + "..."
+                def truncated_value():
+                    if max_length <= 3:
+                        return '*' * max_length
+                    return value[:max_length - 3] + '...'
+
+                value = truncated_value()
             fields.append(SafeAuditField(change.field, value, masked, truncated))
         intent_values = secrets + value_strings(self.entity_id)
         if self._intent_privacy is not None:

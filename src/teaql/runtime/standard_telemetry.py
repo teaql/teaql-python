@@ -28,7 +28,9 @@ class _SafeExporter:
 
     def export(self, batch, *args, **kwargs):
         result_type = export_result(self.signal)
-        ticket = self.queue.begin_export(batch) if self.queue is not None else None
+        ticket = None
+        if self.queue is not None:
+            ticket = self.queue.begin_export(batch)
         if self.queue is not None and ticket is None:
             return result_type.SUCCESS  # Retired SDK deque entries cannot re-export.
         try:
@@ -40,13 +42,17 @@ class _SafeExporter:
         except Exception:
             result = result_type.FAILURE
         failed = getattr(result, 'name', '') == 'FAILURE'
-        if ticket is not None:
-            ticket(failed)
-        elif failed:
-            try:
-                self.pipeline._lost(self.signal, count)
-            except Exception:
-                notice('TeaQL telemetry: export loss accounting incomplete; business outcome unchanged.')
+        def complete_ticket():
+            if ticket is not None:
+                ticket(failed)
+                return
+            if failed:
+                try:
+                    self.pipeline._lost(self.signal, count)
+                except Exception:
+                    notice('TeaQL telemetry: export loss accounting incomplete; business outcome unchanged.')
+
+        complete_ticket()
         return result
 
 
@@ -173,7 +179,9 @@ class StandardTelemetry:
         prefixes = {signal: queue.prefix() for signal, queue in self.queues.items()}
         completed = []
         for signal, provider in (('traces', self.traces), ('logs', self.logs)):
-            event = self._flush_jobs.get(signal) if not close else None
+            event = None
+            if not close:
+                event = self._flush_jobs.get(signal)
             if event is not None and not event.is_set():
                 completed.append(event)
                 continue
@@ -183,10 +191,13 @@ class StandardTelemetry:
             completed.append(event)
             def run(provider=provider, event=event):
                 try:
-                    if close:
-                        provider.shutdown()
-                    else:
+                    def flush_provider():
+                        if close:
+                            provider.shutdown()
+                            return
                         provider.force_flush(timeout_millis=5000)
+
+                    flush_provider()
                 except Exception:
                     notice('TeaQL telemetry: lifecycle incomplete; business outcome unchanged.')
                 finally:
@@ -215,10 +226,13 @@ class StandardTelemetry:
         def metrics():
             try:
                 remaining = max(1, int((deadline - monotonic()) * 1000))
-                if close:
-                    self.metrics.shutdown(timeout_millis=remaining)
-                else:
+                def flush_metrics():
+                    if close:
+                        self.metrics.shutdown(timeout_millis=remaining)
+                        return
                     self.metrics.force_flush(timeout_millis=remaining)
+
+                flush_metrics()
             except Exception:
                 notice('TeaQL telemetry: lifecycle incomplete; business outcome unchanged.')
             finally:
@@ -284,7 +298,12 @@ class _Scope:
                 self.pipeline.queues['logs'].reject_late()
                 return
             self.span.set_attribute('teaql.operation.outcome', outcome)
-            self.span.set_status(trace.Status(trace.StatusCode.OK if outcome == 'success' else trace.StatusCode.ERROR))
+            def status_code():
+                if outcome == 'success':
+                    return trace.StatusCode.OK
+                return trace.StatusCode.ERROR
+
+            self.span.set_status(trace.Status(status_code()))
             elapsed = max(0, monotonic() - self.started) * 1000
             tags = {'teaql.operation.family': self.operation.family, 'teaql.operation.outcome': outcome}
             self.pipeline.duration.record(elapsed, tags)

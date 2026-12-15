@@ -94,10 +94,20 @@ class Template(_Immutable):
 
     def project(self, project):
         # Execute the projection now. Do not retain an invocation callback.
-        return Template(tuple(project(node) if type(node) is str else node for node in self.nodes))
+        def project_node(node):
+            if type(node) is str:
+                return project(node)
+            return node
+
+        return Template(tuple(project_node(node) for node in self.nodes))
 
     def render(self, arguments):
-        return "".join(node if type(node) is str else arguments.get(node.name, "-") for node in self.nodes)
+        def render_node(node):
+            if type(node) is str:
+                return node
+            return arguments.get(node.name, '-')
+
+        return "".join(render_node(node) for node in self.nodes)
 
 
 @dataclass(frozen=True, repr=False)
@@ -152,16 +162,24 @@ class CheckerMessageCatalog(_Immutable):
                     if shape not in SHAPES:
                         invalid()
                     allowed, required = {"field", "system", "input", "input_len", "unit"}, {"field"}
-                    if rule in ("checker.required", "checker.invalid"):
-                        allowed = {"field"}
-                    elif rule in ("checker.min", "checker.max"):
-                        allowed = {"field", "system", "input"}
-                        required.add("system")
-                    elif rule in ("checker.minLength", "checker.maxLength"):
-                        allowed = {"field", "system", "input_len", "unit"}
-                        required.update(("system", "input_len", "unit"))
+                    def allowed_arguments(allowed):
+                        if rule in ("checker.required", "checker.invalid"):
+                            return {"field"}
+                        if rule in ("checker.min", "checker.max"):
+                            allowed = {"field", "system", "input"}
+                            required.add("system")
+                            return allowed
+                        if rule in ("checker.minLength", "checker.maxLength"):
+                            allowed = {"field", "system", "input_len", "unit"}
+                            required.update(("system", "input_len", "unit"))
+                            return allowed
+                        return allowed
+
+                    allowed = allowed_arguments(allowed)
                     if shape != "one":
-                        owner = "object" if shape == "two" else "objectPath"
+                        owner = 'objectPath'
+                        if shape == 'two':
+                            owner = 'object'
                         allowed.add(owner)
                         required.add(owner)
                     compiled[shape] = Template.compile(template, allowed, required)
@@ -188,11 +206,17 @@ class CheckerMessageCatalog(_Immutable):
 
     def lookup(self, locale, rule, shape):
         entry = self._locales.get(locale)
-        template = entry.rules.get(rule, {}).get(shape) if entry else None
-        return MessageSelection(locale, template) if template else None
+        template = None
+        if entry:
+            template = entry.rules.get(rule, {}).get(shape)
+        if template:
+            return MessageSelection(locale, template)
+        return None
 
     def override(self, locale, rule, shape):
-        return self.lookup(locale, rule, shape) if self._application else None
+        if self._application:
+            return self.lookup(locale, rule, shape)
+        return None
 
     def select(self, locale, rule, shape):
         for candidate in (locale, Locale.ENGLISH):
@@ -203,7 +227,9 @@ class CheckerMessageCatalog(_Immutable):
 
     def _patterns(self, locale):
         entry = self._locales.get(locale)
-        return entry.patterns if entry and entry.patterns else BUILTIN._locales[locale].patterns
+        if entry and entry.patterns:
+            return entry.patterns
+        return BUILTIN._locales[locale].patterns
 
     def project_patterns(self, locale, project):
         entry = self._locales.get(locale)
@@ -227,7 +253,9 @@ class CheckerMessageCatalog(_Immutable):
 
 
 def ordinal(position):
-    ending = "th" if 11 <= position % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(position % 10, "th")
+    ending = 'th'
+    if not (11 <= position % 100 <= 13):
+        ending = {1: 'st', 2: 'nd', 3: 'rd'}.get(position % 10, 'th')
     return str(position) + ending
 
 

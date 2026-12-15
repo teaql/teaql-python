@@ -74,38 +74,39 @@ class SqlBusinessIdAllocator:
                         raise RuntimeError(
                             "Business ID allocation requires explicit ensure_schema()"
                         ) from error
-            else:
-                current = int(rows[0]["current_value"])
-                version = int(rows[0]["version"])
-                if current < 0 or version < 1:
-                    raise RuntimeError(
-                        f"Invalid Business ID sequence row for {scope_key}"
-                    )
-                if current >= plan.maximum_sequence:
-                    raise BusinessIdError(
-                        BusinessIdErrorCode.RANGE_EXHAUSTED,
-                        f"Business ID range exhausted for {scope_key}",
-                    )
-                next_value = current + 1
-                changed, _ = await self._transport.execute_sql(CompiledQuery(
-                    "UPDATE teaql_business_id_space SET current_value = "
-                    f"{placeholders[0]}, version = version + 1, updated_at = {placeholders[1]} "
-                    f"WHERE scope_key = {placeholders[2]} AND version = {placeholders[3]} "
-                    f"AND current_value = {placeholders[4]}",
-                    [
-                        Value.from_any(next_value),
-                        Value.from_any(updated_at),
-                        Value.from_any(scope_key),
-                        Value.from_any(version),
-                        Value.from_any(current),
-                    ],
-                ))
-                if changed == 1:
-                    return BusinessIdAllocation(plan.scope, next_value)
-                if changed != 0:
-                    raise RuntimeError(
-                        f"Business ID update for {scope_key} changed {changed} rows"
-                    )
+                await asyncio.sleep(0.001)
+                continue
+            current = int(rows[0]["current_value"])
+            version = int(rows[0]["version"])
+            if current < 0 or version < 1:
+                raise RuntimeError(
+                    f"Invalid Business ID sequence row for {scope_key}"
+                )
+            if current >= plan.maximum_sequence:
+                raise BusinessIdError(
+                    BusinessIdErrorCode.RANGE_EXHAUSTED,
+                    f"Business ID range exhausted for {scope_key}",
+                )
+            next_value = current + 1
+            changed, _ = await self._transport.execute_sql(CompiledQuery(
+                "UPDATE teaql_business_id_space SET current_value = "
+                f"{placeholders[0]}, version = version + 1, updated_at = {placeholders[1]} "
+                f"WHERE scope_key = {placeholders[2]} AND version = {placeholders[3]} "
+                f"AND current_value = {placeholders[4]}",
+                [
+                    Value.from_any(next_value),
+                    Value.from_any(updated_at),
+                    Value.from_any(scope_key),
+                    Value.from_any(version),
+                    Value.from_any(current),
+                ],
+            ))
+            if changed == 1:
+                return BusinessIdAllocation(plan.scope, next_value)
+            if changed != 0:
+                raise RuntimeError(
+                    f"Business ID update for {scope_key} changed {changed} rows"
+                )
             await asyncio.sleep(0.001)
 
         raise BusinessIdError(

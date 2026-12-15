@@ -45,7 +45,12 @@ def capture_entity_query_properties(entity, query):
             value = getattr(node, field.native_name)
             if value is None:
                 continue
-            children = value if field.kind == "many" else (value,)
+            def resolve_children():
+                if field.kind == 'many':
+                    return value
+                return (value,)
+
+            children = resolve_children()
             for child in children:
                 visit(child, relation.query, depth + 1)
 

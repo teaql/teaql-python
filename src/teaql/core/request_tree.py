@@ -28,10 +28,26 @@ class QueryOperation:
                          .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
                          .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')) + "'"
         if self.method is None:
-            return ('framework: ' + self.kind + (' ' + self.relation if self.relation else '')
-                    + (' ' + literal(self.alias) if self.alias is not None else ''))
-        argument = literal(self.alias) if self.alias is not None else (
-            '...' if self.kind == 'relation-select' else '')
+            def alias_suffix():
+                if self.alias is not None:
+                    return ' ' + literal(self.alias)
+                return ''
+
+            def relation_suffix():
+                if self.relation:
+                    return ' ' + self.relation
+                return ''
+
+            return ('framework: ' + self.kind + (relation_suffix())
+                    + (alias_suffix()))
+        def resolve_argument():
+            if self.alias is not None:
+                return literal(self.alias)
+            if self.kind == 'relation-select':
+                return '...'
+            return ''
+
+        argument = resolve_argument()
         return self.method + '(' + argument + ')'
 
 
@@ -48,7 +64,8 @@ class _RequestOwner:
     def __post_init__(self):
         if self.parent is not None:
             object.__setattr__(self, 'invocation', self.parent._invocation_identity)
-        elif self.invocation is None:
+            return
+        if self.invocation is None:
             object.__setattr__(self, 'invocation', object())
 
 
@@ -60,7 +77,9 @@ _owners = {}
 
 def _owner_for(query):
     item = _owners.get(id(query))
-    return item[1] if item is not None and item[0]() is query else None
+    if item is not None and item[0]() is query:
+        return item[1]
+    return None
 
 
 def _retain_owner(query, owner):

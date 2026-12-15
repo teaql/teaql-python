@@ -22,8 +22,12 @@ FORBIDDEN_ATTRIBUTES = frozenset({
 
 def runtime_error_category(error_or_type: BaseException | str) -> str:
     """Derive a stable category from a native error type, never its message."""
-    error_type = (error_or_type if isinstance(error_or_type, str)
-                  else type(error_or_type).__name__).lower()
+    def category_name():
+        if isinstance(error_or_type, str):
+            return error_or_type
+        return type(error_or_type).__name__
+
+    error_type = category_name().lower()
     rules = (
         ("timeout", ("timeout", "deadline")),
         ("authorization", ("authentication", "authorization", "unauthorized", "forbidden", "permission")),
@@ -151,11 +155,14 @@ class _FailOpenScope:
         self._ended = True
         try:
             method = getattr(self._delegate, 'cancelled', None)
-            if method is not None:
-                method(attributes)
-            else:
+            def record_success():
+                if method is not None:
+                    method(attributes)
+                    return
                 import asyncio
                 self._delegate.failure(asyncio.CancelledError())
+
+            record_success()
         except BaseException:
             pass
 
@@ -198,7 +205,12 @@ async def observe_runtime_operation(
     scope = start_runtime_operation(telemetry, operation)
     try:
         result = await work()
-        scope.success(completion(result) if completion else None)
+        def attributes():
+            if completion:
+                return completion(result)
+            return None
+
+        scope.success(attributes())
         return result
     except BaseException as error:
         scope.failure(error)
@@ -215,7 +227,12 @@ def observe_runtime_operation_sync(
     scope = start_runtime_operation(telemetry, operation)
     try:
         result = work()
-        scope.success(completion(result) if completion else None)
+        def attributes():
+            if completion:
+                return completion(result)
+            return None
+
+        scope.success(attributes())
         return result
     except BaseException as error:
         scope.failure(error)

@@ -63,15 +63,15 @@ class ContextFix:
                      fields=fields, operation=operation, eligible=eligible, now=_UNSET)
         token = _active.set(frame)
         try:
-            yield
-        except BaseException:
-            for name in fields:
-                if name in before:
-                    record[name] = deepcopy(before[name])
-                else:
+            try:
+                yield
+            except BaseException:
+                for name in fields:
+                    if name in before:
+                        record[name] = deepcopy(before[name])
+                        continue
                     record.pop(name, None)
-            raise
-        else:
+                raise
             # Fix may repair the final business edit back to its baseline.
             # Keep business repairs; do not let copied Context values persist
             # as the sole remaining change, and do not execute Fix again.
@@ -79,8 +79,8 @@ class ContextFix:
                 for name in fields:
                     if name in before:
                         record[name] = deepcopy(before[name])
-                    else:
-                        record.pop(name, None)
+                        continue
+                    record.pop(name, None)
         finally:
             _active.reset(token)
 
@@ -92,9 +92,16 @@ class ContextFix:
     @staticmethod
     def apply(context, record, field, function, arguments=(), *, location_name=None):
         frame = _active.get()
-        prefix = frame["location"] if frame and frame["context"] is context and frame["record"] is record else ObjectLocation()
+        def resolve_prefix():
+            if frame and frame['context'] is context and (frame['record'] is record):
+                return frame['location']
+            return ObjectLocation()
+
+        prefix = resolve_prefix()
         location = prefix.property(location_name or field)
-        entity = frame["entity"] if frame else None
+        entity = None
+        if frame:
+            entity = frame['entity']
         def invalid():
             result = CheckResult("invalid_type", location, entity_type=entity,
                                 message=f"Context Fix failed at {entity}.{location.model_path}")
@@ -105,7 +112,9 @@ class ContextFix:
         if not frame["eligible"]:
             return
         declaration = frame["fields"].get(field)
-        index = 0 if frame["operation"] == "insert" else 1
+        index = 1
+        if frame['operation'] == 'insert':
+            index = 0
         if not declaration or not declaration[index] or declaration[index] != function:
             raise invalid()
         failure = None
@@ -114,28 +123,64 @@ class ContextFix:
                 frame["now"] = deepcopy(context.get_resource("fix_time"))
             now = deepcopy(frame["now"])
             resolver = context.get_resource("context_fix_resolver")
-            if resolver is not None:
-                value = resolver(context, ContextFixInput(entity, field, function, tuple(arguments), frame["operation"], now))
-            elif function == "now":
-                value = now
-            elif function == "uniStr":
-                value = (arguments[0] if arguments else "") + token_hex(16)
-            else:
+            def resolve_value():
+                if resolver is not None:
+                    return resolver(context, ContextFixInput(entity, field, function, tuple(arguments), frame["operation"], now))
+                if function == "now":
+                    return now
+                if function == "uniStr":
+                    def prefix():
+                        if arguments:
+                            return arguments[0]
+                        return ''
+
+                    return (prefix()) + token_hex(16)
                 raise ValueError("Context function requires a configured resolver")
+
+            value = resolve_value()
             if isawaitable(value):
-                if iscoroutine(value):
-                    value.close()
-                elif callable(getattr(value, "add_done_callback", None)):
-                    value.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+                def discard_awaitable():
+                    if iscoroutine(value):
+                        value.close()
+                        return
+                    if callable(getattr(value, "add_done_callback", None)):
+                        def consume_exception(future):
+                            if future.cancelled():
+                                return None
+                            return future.exception()
+
+                        value.add_done_callback(consume_exception)
+
+                discard_awaitable()
                 raise TypeError("prepare asynchronous Context inputs before save")
-            raw = value.val if isinstance(value, Value) else value
+            def resolve_raw():
+                if isinstance(value, Value):
+                    return value.val
+                return value
+
+            raw = resolve_raw()
             if not ContextFix._valid(declaration[2], raw):
                 raise TypeError("invalid Context field type")
             kind = getattr(declaration[2], "name", declaration[2])
-            record[field] = deepcopy(Value.Json(raw) if kind == "Json" else Value.from_any(value))
+            def field_value():
+                if kind == 'Json':
+                    return Value.Json(raw)
+                return Value.from_any(value)
+
+            record[field] = deepcopy(field_value())
+            def origin_kind():
+                if function == 'now':
+                    return 'clock'
+                return 'context'
+
+            def source_name():
+                if function == 'now':
+                    return 'graphClock'
+                return 'contextFunction:' + function
+
             context.record_fix_evidence(entity, location_name or field,
-                "clock" if function == "now" else "context",
-                "graphClock" if function == "now" else "contextFunction:" + function)
+                origin_kind(),
+                source_name())
         except Exception:
             # Leave the raw exception's catch scope before raising. No cause or
             # hidden __context__ containing provider credentials is retained.
@@ -153,7 +198,12 @@ class ContextFix:
         if kind == "Bool":
             return type(value) is bool
         if kind in ("I64", "U64"):
-            return type(value) is int and ((0 <= value < 1 << 64) if kind == "U64" else (-(1 << 63) <= value < 1 << 63))
+            def within_range():
+                if kind == 'U64':
+                    return 0 <= value < 1 << 64
+                return -(1 << 63) <= value < 1 << 63
+
+            return type(value) is int and (within_range())
         if kind == "F64":
             return type(value) is float and isfinite(value)
         if kind == "Decimal":

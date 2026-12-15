@@ -24,7 +24,9 @@ def _white_space(character: str) -> bool:
 
 def require_intent(value: Optional[str], field_name: str, request_kind: str) -> str:
     if not isinstance(value, str) or not value or all(_white_space(c) for c in value):
-        code = 'QUERY_PURPOSE_REQUIRED' if field_name == 'purpose' else 'REQUEST_COMMENT_REQUIRED'
+        code = 'REQUEST_COMMENT_REQUIRED'
+        if field_name == 'purpose':
+            code = 'QUERY_PURPOSE_REQUIRED'
         raise RequestIntentError(code, field_name, request_kind)
     return value  # Preserve text verbatim; validation must not rewrite evidence.
 

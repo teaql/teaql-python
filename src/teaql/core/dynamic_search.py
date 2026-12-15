@@ -28,7 +28,12 @@ def normalize_dynamic_search(source, entity, models, warn=_warning, max_clauses=
     if entity not in models:
         raise ValueError('Unknown search entity')
     try:
-        value = json.loads(source, parse_constant=_reject_json_constant) if isinstance(source, str) else source
+        def resolve_value():
+            if isinstance(source, str):
+                return json.loads(source, parse_constant=_reject_json_constant)
+            return source
+
+        value = resolve_value()
     except (ValueError, TypeError):
         raise ValueError('Dynamic search requires valid JSON') from None
     if not isinstance(value, dict) or set(value) - {'filter', 'orderBy'}:
@@ -65,28 +70,38 @@ def normalize_dynamic_search(source, entity, models, warn=_warning, max_clauses=
         if item is None:
             return
         valid = False
-        if kind in ('integer', 'timestamp'):
-            valid = (type(item) in (int, float) and abs(item) <= 9007199254740991
-                     and math.isfinite(item) and item == int(item))
-        elif kind == 'number':
-            valid = type(item) in (int, float) and math.isfinite(item)
-        elif kind == 'string':
-            valid = isinstance(item, str)
-        elif kind == 'boolean':
-            valid = type(item) is bool
-        elif kind == 'decimal':
-            valid = (isinstance(item, str) and re.fullmatch(r'[+-]?[0-9]+(?:\.[0-9]+)?', item) is not None
-                     or type(item) in (int, float) and math.isfinite(item))
-        elif kind == 'date' and isinstance(item, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', item):
-            try:
-                valid = date.fromisoformat(item).isoformat() == item
-            except ValueError:
-                pass
+        def matches_kind(valid):
+            if kind in ('integer', 'timestamp'):
+                return (type(item) in (int, float) and abs(item) <= 9007199254740991
+                         and math.isfinite(item) and item == int(item))
+            if kind == 'number':
+                return type(item) in (int, float) and math.isfinite(item)
+            if kind == 'string':
+                return isinstance(item, str)
+            if kind == 'boolean':
+                return type(item) is bool
+            if kind == 'decimal':
+                return (isinstance(item, str) and re.fullmatch(r'[+-]?[0-9]+(?:\.[0-9]+)?', item) is not None
+                         or type(item) in (int, float) and math.isfinite(item))
+            if kind == 'date' and isinstance(item, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', item):
+                try:
+                    valid = date.fromisoformat(item).isoformat() == item
+                except ValueError:
+                    pass
+                return valid
+            return valid
+
+        valid = matches_kind(valid)
         if not valid:
             raise ValueError('Invalid value for known search field')
 
     for path, predicate in filters.items():
-        predicate = predicate if isinstance(predicate, dict) else {'$eq': predicate}
+        def resolve_predicate():
+            if isinstance(predicate, dict):
+                return predicate
+            return {'$eq': predicate}
+
+        predicate = resolve_predicate()
         if len(predicate) != 1 or next(iter(predicate)) not in _OPS:
             raise ValueError('Unsupported or malformed dynamic search operator')
         operator, item = next(iter(predicate.items()))
@@ -100,13 +115,16 @@ def normalize_dynamic_search(source, entity, models, warn=_warning, max_clauses=
             raise ValueError('Known search field has no supported scalar binding')
         if operator == '$contains' and kind != 'string':
             raise ValueError('String operator requires a string field')
-        if isinstance(item, list):
-            if operator not in ('$in', '$notIn'):
-                raise ValueError('Unexpected search value list')
-            for element in item:
-                scalar(element, kind)
-        else:
+        def validate_operand():
+            if isinstance(item, list):
+                if operator not in ('$in', '$notIn'):
+                    raise ValueError('Unexpected search value list')
+                for element in item:
+                    scalar(element, kind)
+                return
             scalar(item, kind)
+
+        validate_operand()
         result['filter'][path] = deepcopy(predicate)
     for order in orders:
         if (not isinstance(order, dict) or set(order) != {'field', 'direction'}
@@ -115,10 +133,10 @@ def normalize_dynamic_search(source, entity, models, warn=_warning, max_clauses=
         kind = field_type(order['field'])
         if kind is None:
             missing(order['field'], 'ORDER_BY')
-        else:
-            if kind == 'unsupported':
-                raise ValueError('Known search field has no supported scalar binding')
-            result['orderBy'].append(dict(order))
+            continue
+        if kind == 'unsupported':
+            raise ValueError('Known search field has no supported scalar binding')
+        result['orderBy'].append(dict(order))
     for warning in warnings:
         warn(dict(warning))
     return result, warnings
@@ -133,7 +151,12 @@ def merge_dynamic_search(base, source, models, filter_binding, order_binding, wa
         raise ValueError('Invalid trusted search binding')
     query = deepcopy(base)
     for expr in filters:
-        query.filter_expr = Expr.new_and(query.filter_expr, expr) if query.filter_expr is not None else expr
+        def resolve_filter_expr():
+            if query.filter_expr is not None:
+                return Expr.new_and(query.filter_expr, expr)
+            return expr
+
+        query.filter_expr = resolve_filter_expr()
     query.order_by_items.extend(orders)
     for warning in warnings:
         warn(dict(warning))
@@ -158,12 +181,19 @@ def merge_generated_scalar_search(base, source, models, warn=_warning):
         name = field(path)
         operator, item = next(iter(condition.items()))
         if item is None and operator in ('$eq', '$ne'):
-            return is_null(column(name)) if operator == '$eq' else is_not_null(column(name))
+            if operator == '$eq':
+                return is_null(column(name))
+            return is_not_null(column(name))
         if item is None:
             raise ValueError('Null supports only equality predicates')
         builders = {'$eq': eq, '$ne': ne, '$gt': gt, '$gte': gte, '$lt': lt, '$lte': lte,
                     '$in': in_list, '$notIn': not_in_list, '$contains': contain}
         return builders[operator](name, item)
 
+    def build_order(path, direction):
+        if direction == 'asc':
+            return OrderBy.asc(field(path))
+        return OrderBy.desc(field(path))
+
     return merge_dynamic_search(base, source, models, predicate,
-        lambda path, direction: OrderBy.asc(field(path)) if direction == 'asc' else OrderBy.desc(field(path)), warn)
+        build_order, warn)

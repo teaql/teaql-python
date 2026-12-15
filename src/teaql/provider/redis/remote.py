@@ -11,10 +11,13 @@ class RedisRemoteCacheProvider:
     def put_to_remote_cache(self, key: str, value: Any, time_to_live_in_seconds: Optional[int] = None):
         try:
             json_str = json.dumps(value)
-            if time_to_live_in_seconds is not None and time_to_live_in_seconds > 0:
-                self.client.setex(key, time_to_live_in_seconds, json_str)
-            else:
+            def store_value():
+                if time_to_live_in_seconds is not None and time_to_live_in_seconds > 0:
+                    self.client.setex(key, time_to_live_in_seconds, json_str)
+                    return
                 self.client.set(key, json_str)
+
+            store_value()
         except Exception:
             pass
 

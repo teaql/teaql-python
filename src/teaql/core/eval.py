@@ -62,23 +62,24 @@ class EvalResult(Generic[T]):
             res = f(self.value)
             if res.result_type == EvalResultType.NotLoaded:
                 new_path = res.attempted_path
-                if new_path == field_name:
-                    pass
-                elif not new_path:
-                    new_path = field_name
-                else:
-                    new_path = f"{field_name}.{new_path}"
+                def qualify_path(new_path):
+                    if new_path == field_name:
+                        pass
+                        return new_path
+                    if not new_path:
+                        return field_name
+                    return f"{field_name}.{new_path}"
+
+                new_path = qualify_path(new_path)
                 return EvalResult.NotLoaded(res.failed_node, new_path)
             return res
-        elif self.result_type == EvalResultType.Null:
+        if self.result_type == EvalResultType.Null:
             return EvalResult.Null()
-        else:
-            return EvalResult.NotLoaded(self.failed_node, self.attempted_path)
+        return EvalResult.NotLoaded(self.failed_node, self.attempted_path)
 
     def map(self, f: Callable[[T], U]) -> 'EvalResult[U]':
         if self.result_type == EvalResultType.Value:
             return EvalResult.Value(f(self.value))
-        elif self.result_type == EvalResultType.Null:
+        if self.result_type == EvalResultType.Null:
             return EvalResult.Null()
-        else:
-            return EvalResult.NotLoaded(self.failed_node, self.attempted_path)
+        return EvalResult.NotLoaded(self.failed_node, self.attempted_path)

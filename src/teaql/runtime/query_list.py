@@ -56,10 +56,13 @@ async def execute_typed_list(context, request: QueryRequest, hydrate: Callable[[
             raise ValueError('grouped projections require a separate projection result boundary')
         total = None
         row_query = root.query
-        if count_operation is None:
-            row_result = await service.query(context, root)
-        else:
-            alias = count_alias if count_alias is not None else '__teaql_total'
+        async def load_result(row_query, total):
+            if count_operation is None:
+                row_result = await service.query(context, root)
+                return row_query, row_result, total
+            alias = '__teaql_total'
+            if count_alias is not None:
+                alias = count_alias
             query = deepcopy(root.query)
             query.aggregates = [item for item in query.aggregates
                                 if not (item.function == AggregateFunction.Count and item.alias == count_alias)]
@@ -68,30 +71,52 @@ async def execute_typed_list(context, request: QueryRequest, hydrate: Callable[[
 
             async def count():
                 result = await service.query(context, root.for_count(count_alias, count_operation))
-                value = result.rows[0].get(alias) if len(result.rows) == 1 else None
+                value = None
+                if len(result.rows) == 1:
+                    value = result.rows[0].get(alias)
                 if (isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0
                         or isinstance(value, float) and not math.isfinite(value) or int(value) != value):
                     raise RuntimeError('dataService did not return an exact list count')
                 return int(value)
 
-            if root.query.id_set_pagination is not None:
-                row_result = await service.query(context, rows_request)
-                retained, accuracy = context.id_set_count()
-                total = retained if accuracy == 'EXACT' else await count()
-            else:
+            async def load_with_count():
+                if root.query.id_set_pagination is not None:
+                    row_result = await service.query(context, rows_request)
+                    retained, accuracy = context.id_set_count()
+                    async def resolve_total():
+                        if accuracy == 'EXACT':
+                            return retained
+                        return await count()
+
+                    total = await resolve_total()
+                    return row_result, total
                 total = await count()
                 row_result = await service.query(context, rows_request)
-        aggregations = {count_alias: total} if count_alias is not None else {}
-        if row_query.aggregates:
-            if len(row_result.rows) != 1:
-                raise RuntimeError('dataService did not return one scalar aggregation result')
-            values = row_result.rows[0]
-            aggregations.update({item.alias: values[item.alias] for item in row_query.aggregates
-                                 if item.alias in values})
-            rows = ()
-        else:
-            rows = (capture_entity_query_properties(hydrate(row), row_query)
+                return row_result, total
+
+            row_result, total = await load_with_count()
+            return row_query, row_result, total
+
+        row_query, row_result, total = await load_result(row_query, total)
+        def resolve_aggregations():
+            if count_alias is not None:
+                return {count_alias: total}
+            return {}
+
+        aggregations = resolve_aggregations()
+        def hydrate_rows():
+            if row_query.aggregates:
+                if len(row_result.rows) != 1:
+                    raise RuntimeError('dataService did not return one scalar aggregation result')
+                values = row_result.rows[0]
+                aggregations.update({item.alias: values[item.alias] for item in row_query.aggregates
+                                     if item.alias in values})
+                rows = ()
+                return rows
+            return (capture_entity_query_properties(hydrate(row), row_query)
                     for row in row_result.rows)
+
+        rows = hydrate_rows()
         return SmartList(rows, facets=row_result.facets, total_count=total, aggregations=aggregations)
 
     return await observe_query_operation(context, service, root, execute,

@@ -51,21 +51,37 @@ class _Receipt:
             return
         self.ended = True
         self.detach()
-        if outcome == "success":
-            self.scope.success()
-        else:
-            self.scope.failure(StorageError(StorageErrorCode.IO if outcome == "cancelled" else StorageErrorCode(outcome)))
-        safe = lambda text: "".join(" " if ord(c) < 32 or 127 <= ord(c) <= 159 else c for c in str(text or ""))
+        def finish_scope():
+            if outcome == "success":
+                self.scope.success()
+                return
+            def error_code():
+                if outcome == 'cancelled':
+                    return StorageErrorCode.IO
+                return StorageErrorCode(outcome)
+
+            self.scope.failure(StorageError(error_code()))
+
+        finish_scope()
+        def clean_character(c):
+            if ord(c) < 32 or 127 <= ord(c) <= 159:
+                return ' '
+            return c
+
+        safe = lambda text: "".join(clean_character(c) for c in str(text or ""))
         event = StorageEvent(self.operation, safe(self.invocation.comment), safe(self.invocation.context.trace_id()),
                              outcome, (time.monotonic() - self.started) * 1000)
         observer = self.invocation.context.get_resource("object_storage_observer")
         try:
-            if observer:
-                observer(event)
-            else:
+            def notify_observer():
+                if observer:
+                    observer(event)
+                    return
                 logging.getLogger("teaql.object_storage").warning(
                     "ObjectStorage operation=%s comment=%s trace=%s outcome=%s elapsedMs=%.3f",
                     event.operation, event.comment, event.trace_id, event.outcome, event.elapsed_ms)
+
+            notify_observer()
         except Exception:
             pass
 
@@ -89,17 +105,23 @@ class _ObservedStream:
         error = None
         try:
             data = self._stream.read(size)
-            if not isinstance(data, bytes) or len(data) > self._remaining or (not data and self._remaining != 0):
-                error = StorageError(StorageErrorCode.IO)
-            else:
+            def account_bytes(error):
+                if not isinstance(data, bytes) or len(data) > self._remaining or (not data and self._remaining != 0):
+                    return StorageError(StorageErrorCode.IO)
                 self._remaining -= len(data)
                 # An unbounded read consumes to EOF in Python's BinaryIO contract.
                 if not data or size < 0:
-                    if self._remaining:
-                        error = StorageError(StorageErrorCode.IO)
-                    else:
+                    def finish_read(error):
+                        if self._remaining:
+                            return StorageError(StorageErrorCode.IO)
                         self._ended = True
                         self._receipt.finish("success")
+                        return error
+
+                    error = finish_read(error)
+                return error
+
+            error = account_bytes(error)
         except Exception:
             error = StorageError(StorageErrorCode.IO)
         if error:
@@ -124,7 +146,12 @@ class _ObservedStream:
             self._stream.close()
         except Exception:
             error = StorageError(StorageErrorCode.IO)
-        self._receipt.finish(error.code.value if error else "cancelled")
+        def close_reason():
+            if error:
+                return error.code.value
+            return 'cancelled'
+
+        self._receipt.finish(close_reason())
         if error:
             raise error
 

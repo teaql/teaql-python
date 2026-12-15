@@ -36,29 +36,35 @@ class ExprFunction(Enum):
 
 class Expr:
     @staticmethod
+    def _operand(value: Any) -> 'Expr':
+        if isinstance(value, Expr):
+            return value
+        return ExprBuilder.value(value)
+
+    @staticmethod
     def eq(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Eq, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Eq, Expr._operand(value))
     @staticmethod
     def ne(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Ne, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Ne, Expr._operand(value))
     @staticmethod
     def gt(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Gt, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Gt, Expr._operand(value))
     @staticmethod
     def gte(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Gte, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Gte, Expr._operand(value))
     @staticmethod
     def lt(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Lt, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Lt, Expr._operand(value))
     @staticmethod
     def lte(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Lte, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Lte, Expr._operand(value))
     @staticmethod
     def like(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Like, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.Like, Expr._operand(value))
     @staticmethod
     def not_like(field: str, value: Any) -> 'Expr':
-        return BinaryExpr(ExprBuilder.column(field), BinaryOp.NotLike, ExprBuilder.value(value) if not isinstance(value, Expr) else value)
+        return BinaryExpr(ExprBuilder.column(field), BinaryOp.NotLike, Expr._operand(value))
 
     @staticmethod
     def new_and(left: 'Expr', right: 'Expr') -> 'Expr':

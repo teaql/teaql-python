@@ -341,13 +341,16 @@ class MutationPolicyRuntimeState:
             validate_canonical_fields(context, operation.entity, operation.changed_values)
             if operation.kind == MutationOperationKind.RECOVER or operation.original_version is not None:
                 next_mutation_version(operation.kind, operation.original_version)
-        policy = self.registry.resolve(plan.request_key) if self.registry else None
-        if policy is None:
-            source = MutationPolicySource.GENERATED_DEFAULT
-            identity = None
-            approval = MutationPolicyApprovalStatus.NOT_APPLICABLE
-            warnings = (MISSING_POLICY,)
-        else:
+        policy = None
+        if self.registry:
+            policy = self.registry.resolve(plan.request_key)
+        def review_policy():
+            if policy is None:
+                source = MutationPolicySource.GENERATED_DEFAULT
+                identity = None
+                approval = MutationPolicyApprovalStatus.NOT_APPLICABLE
+                warnings = (MISSING_POLICY,)
+                return source, identity, approval, warnings
             identity = policy.identity
             if not isinstance(identity, MutationPolicyIdentity):
                 raise MutationPolicyError("customer mutation policy identity is invalid")
@@ -363,17 +366,31 @@ class MutationPolicyRuntimeState:
             if decision.verdict != MutationVerdict.ALLOW:
                 raise MutationPolicyError("customer mutation policy returned an invalid verdict")
             source = MutationPolicySource.CUSTOMER
-            found = (
-                self.approval_provider.find_approval(identity)
-                if self.approval_provider
-                else None
-            )
+            found = None
+            if self.approval_provider:
+                found = self.approval_provider.find_approval(identity)
+            def resolve_approval():
+                if found is not None and found.is_valid_for(identity):
+                    return MutationPolicyApprovalStatus.APPROVED
+                return MutationPolicyApprovalStatus.MISSING
+
             approval = (
-                MutationPolicyApprovalStatus.APPROVED
-                if found is not None and found.is_valid_for(identity)
-                else MutationPolicyApprovalStatus.MISSING
+                resolve_approval()
             )
-            warnings = () if approval == MutationPolicyApprovalStatus.APPROVED else (MISSING_APPROVAL,)
+            def resolve_warnings():
+                if approval == MutationPolicyApprovalStatus.APPROVED:
+                    return ()
+                return (MISSING_APPROVAL,)
+
+            warnings = resolve_warnings()
+            return source, identity, approval, warnings
+
+        source, identity, approval, warnings = review_policy()
+
+        def entity_id(item):
+            if item.entity_id:
+                return _clone_value(item.entity_id)
+            return None
 
         snapshot = MutationGovernanceSnapshot(
             execution_id=plan.execution_id,
@@ -386,7 +403,7 @@ class MutationPolicyRuntimeState:
                 MutationOperationSummary(
                     item.kind,
                     item.entity,
-                    _clone_value(item.entity_id) if item.entity_id else None,
+                    entity_id(item),
                     tuple(sorted(item.changed_values)),
                 )
                 for item in plan.operations
@@ -432,12 +449,9 @@ class MutationPolicyRuntimeState:
         snapshot: MutationGovernanceSnapshot,
         warning_code: str,
     ) -> None:
-        identity = (
-            "none"
-            if snapshot.policy is None
-            else f"{snapshot.policy.policy_id}:{snapshot.policy.version}:"
-                 f"{snapshot.policy.fingerprint}"
-        )
+        identity = 'none'
+        if not (snapshot.policy is None):
+            identity = f'{snapshot.policy.policy_id}:{snapshot.policy.version}:{snapshot.policy.fingerprint}'
         key = f"{snapshot.request_key}|{identity}|{warning_code}"
         with self._warning_lock:
             first = key not in self._emitted_warnings
@@ -498,8 +512,13 @@ def _operations_from_data(data: Any) -> list[MutationOperation]:
             _readonly_values(data.values),
         )]
     if isinstance(data, DeleteCommand):
+        def delete_kind():
+            if data.soft_delete:
+                return MutationOperationKind.DELETE
+            return MutationOperationKind.HARD_DELETE
+
         return [MutationOperation(
-            MutationOperationKind.DELETE if data.soft_delete else MutationOperationKind.HARD_DELETE,
+            delete_kind(),
             data.entity,
             _clone_value(data.id),
             data.expected_version_val,
@@ -526,12 +545,16 @@ def _comment_from_data(data: Any) -> Optional[str]:
                 return comment
         return None
     traces = getattr(data, "trace_chain", ())
-    return traces[-1].comment if traces else None
+    if traces:
+        return traces[-1].comment
+    return None
 
 
 def _request_comment(request: MutationRequest) -> Optional[str]:
     comment = getattr(request, "comment", None)
-    return comment() if callable(comment) else comment
+    if callable(comment):
+        return comment()
+    return comment
 
 
 def _readonly_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
@@ -542,13 +565,16 @@ def _clone_value(value: Optional[Value]) -> Optional[Value]:
     if value is None:
         return None
     raw = value.val
-    if hasattr(raw, "id"):
-        raw = getattr(raw, "id")
-    else:
+    def unwrap(raw):
+        if hasattr(raw, "id"):
+            return getattr(raw, "id")
         try:
             raw = deepcopy(raw)
         except BaseException:
             raw = repr(raw)
+        return raw
+
+    raw = unwrap(raw)
     return Value(raw, getattr(value, "_type_hint", None))
 
 

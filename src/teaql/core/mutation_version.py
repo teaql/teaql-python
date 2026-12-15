@@ -50,16 +50,26 @@ blind soft deletion to live rows. A batch is fully visited before any Fix.
                            RecoverCommand, UpdateCommand)
     if isinstance(data, MutationRequest):
         validate_mutation_versions(data._data)
-    elif isinstance(data, list):
+        return
+    if isinstance(data, list):
         for child in data:
             validate_mutation_versions(child)
-    elif isinstance(data, RecoverCommand):
+        return
+    if isinstance(data, RecoverCommand):
         next_mutation_version("recover", data.expected_version_val)
-    elif isinstance(data, (UpdateCommand, DeleteCommand)) and data.expected_version_val is not None:
-        operation = ("update" if isinstance(data, UpdateCommand) else
-                     "delete" if data.soft_delete else "hard_delete")
+        return
+    if isinstance(data, (UpdateCommand, DeleteCommand)) and data.expected_version_val is not None:
+        def resolve_operation():
+            if isinstance(data, UpdateCommand):
+                return 'update'
+            if data.soft_delete:
+                return 'delete'
+            return 'hard_delete'
+
+        operation = (resolve_operation())
         next_mutation_version(operation, data.expected_version_val)
-    elif isinstance(data, BatchUpdateCommand):
+        return
+    if isinstance(data, BatchUpdateCommand):
         for version in data.batch_expected_versions:
             if version is not None:
                 next_mutation_version("update", version)

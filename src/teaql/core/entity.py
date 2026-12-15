@@ -164,7 +164,12 @@ class EntityRoot:
                         for change_set in self._change_sets
                         for values in (change_set._changes.get(key, {}),)]
         def undo():
-            target = current_key() if current_key else key
+            def resolve_target():
+                if current_key:
+                    return current_key()
+                return key
+
+            target = resolve_target()
             with self._lock:
                 self._discard_fields(target, names)
                 for change_set, before in captured:
@@ -185,21 +190,27 @@ class EntityRoot:
         def restore(later_values, later_deleted):
             with self._lock:
                 self.clear_entity(key)
-                if version is None:
-                    self._original_versions.pop(key, None)
-                else:
+                def restore_version():
+                    if version is None:
+                        self._original_versions.pop(key, None)
+                        return
                     self._original_versions[key] = version
+
+                restore_version()
                 if was_new:
                     self._new_keys.add(key)
-                if was_deleted or later_deleted:
-                    self._deleted_keys.add(key)
-                else:
+                def restore_fields():
+                    if was_deleted or later_deleted:
+                        self._deleted_keys.add(key)
+                        return
                     for layer, values in images:
                         if layer in self._change_sets:
                             for field, value in values.items():
                                 layer.set(key, field, value)
                     for field, value in later_values.items():
                         self._change_sets[-1].set(key, field, value)
+
+                restore_fields()
                 if trace is not None:
                     self._trace_chains[key] = trace
 

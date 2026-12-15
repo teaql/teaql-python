@@ -113,7 +113,12 @@ class S3ObjectStorage:
             try:
                 _sdk_call(lambda: self._client.head_bucket(Bucket=self._bucket))
             except StorageError as error:
-                bucket_error = StorageError(StorageErrorCode.UNAVAILABLE) if error.code == StorageErrorCode.NOT_FOUND else error
+                def resolve_bucket_error(error):
+                    if error.code == StorageErrorCode.NOT_FOUND:
+                        return StorageError(StorageErrorCode.UNAVAILABLE)
+                    return error
+
+                bucket_error = resolve_bucket_error(error)
             if bucket_error:
                 raise bucket_error
         return None

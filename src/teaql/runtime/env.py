@@ -16,12 +16,16 @@ class ServiceRuntimeFromEnv:
         db_url = os.environ.get("TEAQL_DB_URL") or os.environ.get("DATABASE_URL")
         if db_url:
             data_service = None
-            if db_url.startswith("sqlite://") or db_url.startswith("file:"):
-                data_service = create_sqlite_service(db_url)
-            elif db_url.startswith("mysql://"):
-                data_service = create_mysql_service(db_url)
-            elif db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
-                data_service = create_postgres_service(db_url)
+            def connect(data_service):
+                if db_url.startswith("sqlite://") or db_url.startswith("file:"):
+                    return create_sqlite_service(db_url)
+                if db_url.startswith("mysql://"):
+                    return create_mysql_service(db_url)
+                if db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
+                    return create_postgres_service(db_url)
+                return data_service
+
+            data_service = connect(data_service)
                 
             if data_service:
                 context.insert_resource("dataService", data_service)

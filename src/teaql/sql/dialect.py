@@ -214,13 +214,21 @@ class SqlDialect(ABC):
                 and str(kind).lower() not in ("i64", "u64", "integer", "long")):
             return value
         unsigned = kind == DataType.U64 or str(kind).lower() == "u64"
-        integer = value.try_u64() if unsigned else (
-            value.try_i32() if prop._is_int32 or str(kind).lower() == "integer" else value.try_i64())
+        def resolve_integer():
+            if unsigned:
+                return value.try_u64()
+            if prop._is_int32 or str(kind).lower() == 'integer':
+                return value.try_i32()
+            return value.try_i64()
+
+        integer = resolve_integer()
         if integer is None:
             raise ValueError(f"invalid integral mutation field {prop.name}")
         # Exact Decimal integers are legal Fix output. Bind their integer
         # value, not a scaled string which SQLite may store as rounded REAL.
-        return Value.U64(integer) if unsigned else Value.I64(integer)
+        if unsigned:
+            return Value.U64(integer)
+        return Value.I64(integer)
 
     def compile_insert(self, entity: EntityDescriptor, command: InsertCommand) -> CompiledQuery:
         columns = []
@@ -302,19 +310,25 @@ class SqlDialect(ABC):
         if command.soft_delete:
             if not version_property:
                 raise MissingVersionPropertyError(entity._name)
-            if command.expected_version_val is not None:
-                self.bind_field(params, Value.I64(next_mutation_version("delete", command.expected_version_val)), entity, version_property.name)
-            else:
+            def bind_version():
+                if command.expected_version_val is not None:
+                    self.bind_field(params, Value.I64(next_mutation_version("delete", command.expected_version_val)), entity, version_property.name)
+                    return
                 self.bind_field(params, Value.I64(-1), entity, version_property.name)
+
+            bind_version()
                 
             self.bind_field(params, command.id, entity, id_property.name)
             predicates = [f"{self.quote_ident(id_property.column_name_val)} = {self.placeholder(len(params))}"]
             
-            if command.expected_version_val is not None:
-                self.bind_field(params, Value.I64(command.expected_version_val), entity, version_property.name)
-                predicates.append(f"{self.quote_ident(version_property.column_name_val)} = {self.placeholder(len(params))}")
-            else:
+            def bind_version():
+                if command.expected_version_val is not None:
+                    self.bind_field(params, Value.I64(command.expected_version_val), entity, version_property.name)
+                    predicates.append(f"{self.quote_ident(version_property.column_name_val)} = {self.placeholder(len(params))}")
+                    return
                 predicates.append(f"{self.quote_ident(version_property.column_name_val)} > 0")
+
+            bind_version()
                 
             sql = f"UPDATE {self.quote_ident(table_name)} SET {self.quote_ident(version_property.column_name_val)} = {self.placeholder(1)} WHERE {' AND '.join(predicates)}"
             return CompiledQuery(sql=sql, params=params)
@@ -358,17 +372,23 @@ class SqlDialect(ABC):
         return self.quote_ident(prop.column_name_val)
 
     def order_by_sql(self, entity: EntityDescriptor, order_by: OrderBy, params: List[Value]) -> str:
-        if order_by.expr is not None:
-            field = self.compile_expr(entity, order_by.expr, params)
-        else:
-            field = self.column_sql(entity, order_by.field_name)
-        direction = "ASC" if order_by.direction == SortDirection.Asc else "DESC"
+        def order_field():
+            if order_by.expr is not None:
+                return self.compile_expr(entity, order_by.expr, params)
+            return self.column_sql(entity, order_by.field_name)
+
+        field = order_field()
+        direction = 'DESC'
+        if order_by.direction == SortDirection.Asc:
+            direction = 'ASC'
         return f"{field} {direction}"
         
     def select_projection(self, entity: EntityDescriptor, query: SelectQuery, params: List[Value]) -> str:
         def property_projection(p):
             column = self.quote_ident(p.column_name_val)
-            return column if p.column_name_val == p.name else f"{column} AS {self.quote_ident(p.name)}"
+            if p.column_name_val == p.name:
+                return column
+            return f'{column} AS {self.quote_ident(p.name)}'
             
         if not query.projection and not query.expr_projection and not query.raw_projections and not query.dynamic_properties:
             return ", ".join(property_projection(p) for p in getattr(entity, 'properties', []))
@@ -418,7 +438,9 @@ class SqlDialect(ABC):
                 parts.append(aliased)
                 
         for agg in query.aggregates:
-            field = "*" if agg.function == AggregateFunction.Count and agg.field == "*" else self.column_sql(entity, agg.field)
+            field = '*'
+            if not (agg.function == AggregateFunction.Count and agg.field == '*'):
+                field = self.column_sql(entity, agg.field)
             func_sql = {
                 AggregateFunction.Count: "COUNT",
                 AggregateFunction.Sum: "SUM",
@@ -433,8 +455,9 @@ class SqlDialect(ABC):
                 AggregateFunction.BitOr: "BIT_OR",
                 AggregateFunction.BitXor: "BIT_XOR",
             }[agg.function]
-            call = ("COUNT(*)" if field == "*" else
-                    self.aggregate_call_sql(entity, func_sql, ColumnExpr(agg.field), params))
+            call = 'COUNT(*)'
+            if not (field == '*'):
+                call = self.aggregate_call_sql(entity, func_sql, ColumnExpr(agg.field), params)
             parts.append(f"{call} AS {self.quote_ident(agg.alias)}")
             
         return ", ".join(parts)
@@ -442,8 +465,7 @@ class SqlDialect(ABC):
     def compile_projection(self, entity: EntityDescriptor, query: SelectQuery, params: List[Value]) -> str:
         if not query.aggregates:
             return self.select_projection(entity, query, params)
-        else:
-            return self.aggregate_projection(entity, query, params)
+        return self.aggregate_projection(entity, query, params)
             
     def field_log_policy(self, entity, field):
         from teaql.runtime.log_privacy import field_log_policy
@@ -452,8 +474,8 @@ class SqlDialect(ABC):
     def bind_field(self, params, value, entity, field):
         if isinstance(params, SQLBindings):
             params.append(value, self.field_log_policy(entity, field))
-        else:
-            params.append(value)
+            return
+        params.append(value)
 
     def expression_log_policy(self, entity, expr):
         def columns(node):
@@ -475,12 +497,12 @@ class SqlDialect(ABC):
     def _compile_expr(self, entity: EntityDescriptor, expr: Expr, params: List[Value]) -> str:
         if isinstance(expr, ColumnExpr):
             return self.column_sql(entity, expr.name)
-        elif isinstance(expr, ValueExpr):
+        if isinstance(expr, ValueExpr):
             params.append(expr.value)
             return self.placeholder(len(params))
-        elif isinstance(expr, FunctionExpr):
+        if isinstance(expr, FunctionExpr):
             return self.compile_function(entity, expr.function, expr.args, params)
-        elif isinstance(expr, BinaryExpr):
+        if isinstance(expr, BinaryExpr):
             if expr.op in (BinaryOp.In, BinaryOp.NotIn, BinaryOp.InLarge, BinaryOp.NotInLarge):
                 return self.compile_in(entity, expr.left, expr.op, expr.right, params)
             original = getattr(expr.right, '_like_operand', None)
@@ -497,22 +519,22 @@ class SqlDialect(ABC):
                 BinaryOp.Lt: "<", BinaryOp.Lte: "<=", BinaryOp.Like: "LIKE", BinaryOp.NotLike: "NOT LIKE"
             }[expr.op]
             return f"({lhs} {op_str} {rhs})"
-        elif isinstance(expr, SubQueryExpr):
+        if isinstance(expr, SubQueryExpr):
             return self.compile_subquery(entity, expr.left, expr.op, expr.entity, expr.query, params)
-        elif isinstance(expr, BetweenExpr):
+        if isinstance(expr, BetweenExpr):
             e = self.compile_expr(entity, expr.expr, params)
             l = self.compile_expr(entity, expr.lower, params)
             u = self.compile_expr(entity, expr.upper, params)
             return f"({e} BETWEEN {l} AND {u})"
-        elif isinstance(expr, IsNullExpr):
+        if isinstance(expr, IsNullExpr):
             return f"({self.compile_expr(entity, expr.expr, params)} IS NULL)"
-        elif isinstance(expr, IsNotNullExpr):
+        if isinstance(expr, IsNotNullExpr):
             return f"({self.compile_expr(entity, expr.expr, params)} IS NOT NULL)"
-        elif isinstance(expr, AndExpr):
+        if isinstance(expr, AndExpr):
             return self.compile_joined(entity, expr.exprs, "AND", params)
-        elif isinstance(expr, OrExpr):
+        if isinstance(expr, OrExpr):
             return self.compile_joined(entity, expr.exprs, "OR", params)
-        elif isinstance(expr, NotExpr):
+        if isinstance(expr, NotExpr):
             return f"(NOT {self.compile_expr(entity, expr.expr, params)})"
         return ""
 
@@ -520,23 +542,22 @@ class SqlDialect(ABC):
         if function == ExprFunction.Soundex:
             if len(args) != 1: raise InvalidFunctionArgumentsError("SOUNDEX expects exactly one argument")
             return f"SOUNDEX({self.compile_expr(entity, args[0], params)})"
-        elif function == ExprFunction.Gbk:
+        if function == ExprFunction.Gbk:
             return self.compile_gbk_function(entity, args, params)
-        elif function == ExprFunction.Count and not args:
+        if function == ExprFunction.Count and not args:
             return "COUNT(*)"
-        else:
-            func_map = {
-                ExprFunction.Count: "COUNT", ExprFunction.Sum: "SUM", ExprFunction.Avg: "AVG",
-                ExprFunction.Min: "MIN", ExprFunction.Max: "MAX", ExprFunction.Stddev: "STDDEV",
-                ExprFunction.StddevPop: "STDDEV_POP", ExprFunction.VarSamp: "VAR_SAMP",
-                ExprFunction.VarPop: "VAR_POP", ExprFunction.BitAnd: "BIT_AND",
-                ExprFunction.BitOr: "BIT_OR", ExprFunction.BitXor: "BIT_XOR"
-            }
-            if function not in func_map:
-                raise InvalidFunctionArgumentsError(f"Unsupported function: {function}")
-            if len(args) != 1:
-                raise InvalidFunctionArgumentsError(f"{func_map[function]} expects exactly one argument")
-            return self.aggregate_call_sql(entity, func_map[function], args[0], params)
+        func_map = {
+            ExprFunction.Count: "COUNT", ExprFunction.Sum: "SUM", ExprFunction.Avg: "AVG",
+            ExprFunction.Min: "MIN", ExprFunction.Max: "MAX", ExprFunction.Stddev: "STDDEV",
+            ExprFunction.StddevPop: "STDDEV_POP", ExprFunction.VarSamp: "VAR_SAMP",
+            ExprFunction.VarPop: "VAR_POP", ExprFunction.BitAnd: "BIT_AND",
+            ExprFunction.BitOr: "BIT_OR", ExprFunction.BitXor: "BIT_XOR"
+        }
+        if function not in func_map:
+            raise InvalidFunctionArgumentsError(f"Unsupported function: {function}")
+        if len(args) != 1:
+            raise InvalidFunctionArgumentsError(f"{func_map[function]} expects exactly one argument")
+        return self.aggregate_call_sql(entity, func_map[function], args[0], params)
 
     def aggregate_call_sql(self, entity, function_name, argument, params):
         return f"{function_name}({self.compile_expr(entity, argument, params)})"
@@ -548,29 +569,42 @@ class SqlDialect(ABC):
         
     def compile_subquery(self, entity: EntityDescriptor, left: Expr, op: BinaryOp, sub_entity: EntityDescriptor, query: SelectQuery, params: List[Value]) -> str:
         lhs = self.compile_expr(entity, left, params)
-        if op in (BinaryOp.In, BinaryOp.InLarge): operator = "IN"
-        elif op in (BinaryOp.NotIn, BinaryOp.NotInLarge): operator = "NOT IN"
-        else: raise InvalidSubQueryOperatorError(str(op))
+        def membership_operator():
+            if op in (BinaryOp.In, BinaryOp.InLarge):
+                return "IN"
+            if op in (BinaryOp.NotIn, BinaryOp.NotInLarge):
+                return "NOT IN"
+            raise InvalidSubQueryOperatorError(str(op))
+
+        operator = membership_operator()
         subquery = self.compile_select_sql(sub_entity, query, params)
         return f"({lhs} {operator} ({subquery}))"
         
     def compile_joined(self, entity: EntityDescriptor, parts: List[Expr], joiner: str, params: List[Value]) -> str:
         compiled = [self.compile_expr(entity, p, params) for p in parts]
-        return f"({' '.join([f' {joiner} ']*len(compiled)).join(compiled)})" if len(compiled) == 1 else f"({f' {joiner} '.join(compiled)})"
+        if len(compiled) == 1:
+            return f"({' '.join([f' {joiner} '] * len(compiled)).join(compiled)})"
+        return f"({f' {joiner} '.join(compiled)})"
 
     def compile_in(self, entity: EntityDescriptor, left: Expr, op: BinaryOp, right: Expr, params: List[Value]) -> str:
         lhs = self.compile_expr(entity, left, params)
-        operator = "IN" if op in (BinaryOp.In, BinaryOp.InLarge) else "NOT IN"
+        operator = 'NOT IN'
+        if op in (BinaryOp.In, BinaryOp.InLarge):
+            operator = 'IN'
         if isinstance(right, ValueExpr) and right.value._type_hint == DataType.Json and isinstance(right.value._data, list):
             values = right.value._data
             if not values:
                 raise EmptyInListError()
             placeholders = []
             for v in values:
-                val_to_append = v if isinstance(v, Value) else Value.from_any(v)
+                def resolve_val_to_append():
+                    if isinstance(v, Value):
+                        return v
+                    return Value.from_any(v)
+
+                val_to_append = resolve_val_to_append()
                 params.append(val_to_append)
                 placeholders.append(self.placeholder(len(params)))
             return f"({lhs} {operator} ({', '.join(placeholders)}))"
-        else:
-            rhs = self.compile_expr(entity, right, params)
-            return f"({lhs} {operator} ({rhs}))"
+        rhs = self.compile_expr(entity, right, params)
+        return f"({lhs} {operator} ({rhs}))"

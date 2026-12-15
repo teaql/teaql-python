@@ -14,14 +14,21 @@ def canonical_field_results(descriptor, record, location=None):
     prefix = location or ObjectLocation()
     if isinstance(prefix, str):
         prefix = ObjectLocation.from_model_path(prefix)
-    return [CheckResult("unknown_field", prefix.property(field) if isinstance(field, str) else prefix,
+    def field_path(field):
+        if isinstance(field, str):
+            return prefix.property(field)
+        return prefix
+
+    return [CheckResult("unknown_field", field_path(field),
                         entity_type=descriptor._name)
             for field in record if not isinstance(field, str) or field not in allowed]
 
 
 def validate_canonical_fields(context, entity, record, location=None):
     lookup = getattr(context, "entity", None)
-    descriptor = lookup(entity) if callable(lookup) else None
+    descriptor = None
+    if callable(lookup):
+        descriptor = lookup(entity)
     results = canonical_field_results(descriptor, record, location)
     if results:
         context.translate_check_results(results)

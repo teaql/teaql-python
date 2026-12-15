@@ -59,7 +59,12 @@ def _intent_bindings(compiled, request):
     # Resolve each source's policy before flattening: credential detection and
     # malformed-policy handling depend on the original statement, not the child.
     inherited = getattr(request, '_log_intent_source', None)
-    sources = [inherited, compiled] if inherited is not None else [compiled]
+    def resolve_sources():
+        if inherited is not None:
+            return [inherited, compiled]
+        return [compiled]
+
+    sources = resolve_sources()
     result = CompiledQuery('', [], parameter_log_policies=[], sql_origin='generated')
     for source in sources:
         _append_intent_bindings(result, source)
@@ -179,7 +184,9 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
     def _backend_name(self) -> str:
         kind = self.dialect.kind()
         name = getattr(kind, 'name', str(kind)).lower()
-        return 'postgres' if name == 'postgresql' else name
+        if name == 'postgresql':
+            return 'postgres'
+        return name
 
     def _normalize_loaded_scalars(self, rows, descriptor, query=None):
         validate_loaded_integrals(rows, descriptor, query)
@@ -204,9 +211,14 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     result_fields[aggregate.alias] = aggregate.field
             for projection in query.expr_projection:
                 expr = projection.expr
-                argument = (expr.args[0] if isinstance(expr, FunctionExpr) and len(expr.args) == 1
-                            and expr.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max)
-                            else expr if isinstance(expr, ColumnExpr) else None)
+                def resolve_argument():
+                    if isinstance(expr, FunctionExpr) and len(expr.args) == 1 and (expr.function in (ExprFunction.Sum, ExprFunction.Min, ExprFunction.Max)):
+                        return expr.args[0]
+                    if isinstance(expr, ColumnExpr):
+                        return expr
+                    return None
+
+                argument = (resolve_argument())
                 if isinstance(argument, ColumnExpr) and argument.name in decimal_properties:
                     result_fields[projection.alias] = argument.name
         for prop in decimal_properties.values():
@@ -241,9 +253,14 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     result_fields[aggregate.alias] = properties[aggregate.field]
             for projection in query.expr_projection:
                 expr = projection.expr
-                argument = (expr.args[0] if isinstance(expr, FunctionExpr) and len(expr.args) == 1
-                            and expr.function in (ExprFunction.Min, ExprFunction.Max)
-                            else expr if isinstance(expr, ColumnExpr) else None)
+                def resolve_argument():
+                    if isinstance(expr, FunctionExpr) and len(expr.args) == 1 and (expr.function in (ExprFunction.Min, ExprFunction.Max)):
+                        return expr.args[0]
+                    if isinstance(expr, ColumnExpr):
+                        return expr
+                    return None
+
+                argument = (resolve_argument())
                 if isinstance(argument, ColumnExpr) and argument.name in properties:
                     result_fields[projection.alias] = properties[argument.name]
         for prop in properties.values():
@@ -259,36 +276,55 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                         if isinstance(current, Timestamp):
                             current = current.millis
                         if isinstance(current, str):
-                            current = (int(current) if current.lstrip('-').isdigit()
-                                       else datetime.fromisoformat(current.replace('Z', '+00:00')))
-                        if isinstance(current, datetime):
-                            # Database DATETIME(3) is canonical UTC in the accepted
-                            # MySQL mapping. Never consult the application host zone.
-                            row[key] = (current if current.tzinfo is not None else current.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
-                        elif isinstance(current, int) and not isinstance(current, bool):
-                            row[key] = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=current)
-                        else:
+                            def resolve_current():
+                                if current.lstrip('-').isdigit():
+                                    return int(current)
+                                return datetime.fromisoformat(current.replace('Z', '+00:00'))
+
+                            current = (resolve_current())
+                        def convert_datetime():
+                            if isinstance(current, datetime):
+                                # Database DATETIME(3) is canonical UTC in the accepted
+                                # MySQL mapping. Never consult the application host zone.
+                                def with_timezone():
+                                    if current.tzinfo is not None:
+                                        return current
+                                    return current.replace(tzinfo=timezone.utc)
+
+                                row[key] = (with_timezone()).astimezone(timezone.utc)
+                                return
+                            if isinstance(current, int) and not isinstance(current, bool):
+                                row[key] = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=current)
+                                return
                             raise ValueError()
+
+                        convert_datetime()
                     except (TypeError, ValueError, OverflowError):
                         raise ValueError(f'invalid loaded Timestamp field {descriptor._name}.{prop.name}') from None
                     continue
                 if prop.property_type == DataType.Time or str(prop.property_type).lower() == 'time':
-                    if isinstance(current, str):
-                        try:
-                            row[key] = wall_time.fromisoformat(current)
-                        except ValueError:
-                            raise ValueError(f'invalid loaded Time field {descriptor._name}.{prop.name}') from None
-                    elif not isinstance(current, wall_time):
-                        raise ValueError(f'invalid loaded Time field {descriptor._name}.{prop.name}')
+                    def convert_text():
+                        if isinstance(current, str):
+                            try:
+                                row[key] = wall_time.fromisoformat(current)
+                            except ValueError:
+                                raise ValueError(f'invalid loaded Time field {descriptor._name}.{prop.name}') from None
+                            return
+                        if not isinstance(current, wall_time):
+                            raise ValueError(f'invalid loaded Time field {descriptor._name}.{prop.name}')
+
+                    convert_text()
                     continue
                 if isinstance(current, datetime):
                     row[key] = current.date()
-                elif isinstance(current, str):
+                    continue
+                if isinstance(current, str):
                     try:
                         row[key] = date.fromisoformat(current)
                     except ValueError:
                         raise ValueError(f'invalid loaded Date field {descriptor._name}.{prop.name}') from None
-                elif not isinstance(current, date):
+                    continue
+                if not isinstance(current, date):
                     raise ValueError(f'invalid loaded Date field {descriptor._name}.{prop.name}')
 
     def _query_intent_bindings(self, compiled, request):
@@ -318,11 +354,15 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             descriptor = self.schema_provider.get_entity(entity)
             children = []
             for relation in query.relations:
-                model = descriptor.relation_by_name(relation.name) if descriptor else None
+                model = None
+                if descriptor:
+                    model = descriptor.relation_by_name(relation.name)
                 if relation.query is not None and model is not None:
                     children.append((relation.query, model.target_entity))
             for aggregate in query.relation_aggregates:
-                model = descriptor.relation_by_name(aggregate.relation_name) if descriptor else None
+                model = None
+                if descriptor:
+                    model = descriptor.relation_by_name(aggregate.relation_name)
                 if model is not None:
                     children.append((aggregate.query, model.target_entity))
             for facet in query.facets:
@@ -401,17 +441,29 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                           outcome, result_count=None, affected_rows=None, intent_privacy=None, correlation=None):
         """Project through context; never attach driver exceptions to diagnostics."""
         query = operation == DataServiceOperation.Query
-        entity = request.query.entity if query else request._data.entity
-        comment = request._comment if query else getattr(request, 'comment', None)
+        def resolve_entity():
+            if query:
+                return request.query.entity
+            return request._data.entity
+
+        entity = resolve_entity()
+        def resolve_comment():
+            if query:
+                return request._comment
+            return getattr(request, 'comment', None)
+
+        comment = resolve_comment()
         if not query and callable(comment):
             comment = comment()
         provider = self._backend_name()
-        sql_operation = 'select' if query else operation.name.lower()
-        if query:
-            trace_source = [TraceNode(kind='comment', name=request.origin_entity, comment=comment),
-                            TraceNode(kind='purpose', name=request.origin_entity, comment=request._purpose),
-                            *request.trace_chain]
-        else:
+        sql_operation = 'select'
+        if not (query):
+            sql_operation = operation.name.lower()
+        def trace_nodes():
+            if query:
+                return [TraceNode(kind='comment', name=request.origin_entity, comment=comment),
+                                TraceNode(kind='purpose', name=request.origin_entity, comment=request._purpose),
+                                *request.trace_chain]
             chain = [*request.mutation_lineage, *request.trace_chain()]
             root = next((trace_name(node) for node in chain if trace_name(node).strip()), entity)
             target_id = getattr(request._data, 'id', None)
@@ -420,6 +472,29 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             target_id = getattr(target_id, 'val', target_id)
             trace_source = [TraceNode(kind='auditReason', name=root, comment=comment),
                             *chain, TraceNode(kind='entity', name=entity, entity_id=target_id)]
+            return trace_source
+
+        trace_source = trace_nodes()
+        def query_purpose():
+            if query:
+                return request._purpose
+            return None
+
+        def audit_reason():
+            if query:
+                return None
+            return comment
+
+        def query_chain():
+            if query:
+                return request.business_trace_chain
+            return ()
+
+        def mutation_chain():
+            if query:
+                return ()
+            return request.mutation_lineage
+
         metadata = ExecutionMetadata(
             backend=provider, operation=operation, started_at=started_at,
             ended_at=datetime.now(), execution_outcome=outcome,
@@ -427,17 +502,19 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             parameter_log_policies=compiled.parameter_log_policies,
             sql_origin=compiled.sql_origin, database_kind=self.dialect.kind(), debug_query='',
             result_count=result_count, affected_rows=affected_rows,
-            comment=comment, purpose=request._purpose if query else None,
-            audit_reason=None if query else comment,
+            comment=comment, purpose=query_purpose(),
+            audit_reason=audit_reason(),
             trace_chain=canonical_sql_trace_path(trace_source, provider, sql_operation),
-            request_trace_chain=request.business_trace_chain if query else (),
-            mutation_lineage=() if query else request.mutation_lineage,
+            request_trace_chain=query_chain(),
+            mutation_lineage=mutation_chain(),
         )
         # Not a dataclass/wire field. This identity belongs to the physical call.
         metadata._sql_correlation = correlation
         if context is not None:
             try:
-                source = getattr(request, '_log_intent_source', None) if query else None
+                source = None
+                if query:
+                    source = getattr(request, '_log_intent_source', None)
                 target_id = None
                 if not query:
                     target_id = getattr(request._data, 'id', None)
@@ -447,12 +524,20 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                             if getattr(prop, '_is_id', False) or getattr(prop, 'is_id_val', False)), None)
                         if id_property is not None:
                             target_id = getattr(request._data, 'values', {}).get(id_property.name)
-                if source is None and target_id is None and intent_privacy is None:
-                    context.record_metadata_log(metadata)
-                else:
+                def record_metadata():
+                    if source is None and target_id is None and intent_privacy is None:
+                        context.record_metadata_log(metadata)
+                        return
+                    def target_ids():
+                        if target_id is None:
+                            return ()
+                        return (target_id,)
+
                     context._record_metadata_log(metadata, intent_source=source,
-                        intent_values=() if target_id is None else (target_id,),
+                        intent_values=target_ids(),
                         intent_privacy=intent_privacy)
+
+                record_metadata()
             except Exception:
                 # A broken diagnostic destination must not replace an in-flight
                 # driver failure, cancellation or generator close.
@@ -536,13 +621,22 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     raise
                 # Preserve the error/close already being propagated.
             finally:
-                count = observation.delivered if observation is not None else delivered
-                if outcome == 'success':
-                    statement.success({'teaql.result.cardinality': count})
-                elif outcome == 'cancelled':
-                    statement.cancelled({'teaql.result.cardinality': count})
-                else:
+                def resolve_count():
+                    if observation is not None:
+                        return observation.delivered
+                    return delivered
+
+                count = resolve_count()
+                def finish_statement():
+                    if outcome == 'success':
+                        statement.success({'teaql.result.cardinality': count})
+                        return
+                    if outcome == 'cancelled':
+                        statement.cancelled({'teaql.result.cardinality': count})
+                        return
                     statement.failure(failure)
+
+                finish_statement()
                 self._record_statement(context, request, compiled, started_at,
                                        DataServiceOperation.Query, outcome, result_count=count,
                                        correlation=statement.correlation)
@@ -613,8 +707,13 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             statement.success()
         except BaseException as e:
             if 'statement' in locals(): statement.failure(e)
+            def failure_outcome():
+                if isinstance(e, asyncio.CancelledError):
+                    return 'cancelled'
+                return 'failure'
+
             self._record_statement(context, request, compiled, start, DataServiceOperation.Query,
-                                   'cancelled' if isinstance(e, asyncio.CancelledError) else 'failure',
+                                   failure_outcome(),
                                    correlation=getattr(locals().get('statement'), 'correlation', None))
             if isinstance(e, Exception):
                 raise TransportError(e) from e
@@ -652,8 +751,15 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             relation = entity_desc.relation_by_name(facet.relation_name)
             # Legacy numeric partitions still work, but only model metadata can
             # identify a relationship or add a logical traversal to the trace.
-            member_field = relation.local_key if relation else facet.relation_name
-            target_field = relation.foreign_key if relation else 'id'
+            def resolve_member_field():
+                if relation:
+                    return relation.local_key
+                return facet.relation_name
+
+            member_field = resolve_member_field()
+            target_field = 'id'
+            if relation:
+                target_field = relation.foreign_key
             if relation and relation.target_entity != facet.query.entity:
                 raise CompileError(SqlCompileError(
                     f'facet target differs from relation: {request.query.entity}.{facet.relation_name}'))
@@ -679,7 +785,12 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             membership_result = await self._query(context, operation.derive_helper(
                 membership_query, 'aggregate ' + facet.relation_name))
             member_property = entity_desc.property_by_name(member_field)
-            member_column = member_property.column_name_val if member_property else member_field
+            def resolve_member_column():
+                if member_property:
+                    return member_property.column_name_val
+                return member_field
+
+            member_column = resolve_member_column()
             counts = {
                 str(row[member_column]): int(row[sql_count_aliases[0]])
                 for row in membership_result.rows
@@ -718,11 +829,19 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 member_values = [Value.from_any(row[member_column])
                                  for row in membership_result.rows
                                  if row.get(member_column) is not None]
-                membership = (BinaryExpr(ColumnExpr(target_field), BinaryOp.In,
-                                         ValueExpr(Value.List(member_values)))
-                              if member_values else ValueExpr(Value.Bool(False)))
+                def resolve_membership():
+                    if member_values:
+                        return BinaryExpr(ColumnExpr(target_field), BinaryOp.In, ValueExpr(Value.List(member_values)))
+                    return ValueExpr(Value.Bool(False))
+
+                membership = (resolve_membership())
                 nested_query.and_filter(membership)
-            nested_request = operation.derive_child(nested_query, facet.relation_name if relation else None)
+            def facet_relation():
+                if relation:
+                    return facet.relation_name
+                return None
+
+            nested_request = operation.derive_child(nested_query, facet_relation())
             nested_result = await self._query(context, nested_request)
             facet_rows = []
             for row in nested_result.rows:
@@ -859,13 +978,23 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     raise CompileError(SqlCompileError(f"missing relation: {query.entity}.{load.name}"))
                 local_keys = parent_keys[relation.local_key]
                 parent_ids = [key for key in local_keys if key is not None]
-                child_query = deepcopy(load.query) if load.query is not None else SelectQuery(relation.target_entity)
+                def resolve_child_query():
+                    if load.query is not None:
+                        return deepcopy(load.query)
+                    return SelectQuery(relation.target_entity)
+
+                child_query = resolve_child_query()
                 child_query.entity = relation.target_entity
                 # A batched relation SELECT can serve several parents, but its
                 # Facet counts belong to each parent's full filtered membership.
                 # Preserve the finite selection tree while deferring that work
                 # until scalar parent keys have been used to assemble the rows.
-                relation_facets = child_query.facets if relation.is_many else []
+                def resolve_relation_facets():
+                    if relation.is_many:
+                        return child_query.facets
+                    return []
+
+                relation_facets = resolve_relation_facets()
                 if relation_facets:
                     child_query.facets = []
                 if relation.foreign_key not in child_query.projection:
@@ -873,8 +1002,13 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 limited = child_query.slice is not None and child_query.slice.limit is not None
                 if limited:
                     # Aggregate rows have group identities, not source-row IDs.
+                    def default_order():
+                        if not child_query.aggregates:
+                            return ['id']
+                        return []
+
                     stable_fields = child_query.group_by_items or (
-                        ['id'] if not child_query.aggregates else [])
+                        default_order())
                     for field in stable_fields:
                         if not any(order.field_name == field for order in child_query.order_by_items):
                             child_query.order_asc(field)
@@ -884,28 +1018,30 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     provider_policy == "always_probe" and threshold is None
                     or threshold is not None and threshold > 0 and len(parent_ids) <= threshold
                 )
-                if not parent_ids:
-                    # Missing/NULL local keys have no relation membership.
-                    # Do not compile IN [] or accidentally load orphan rows.
-                    children, child_keys = [], []
-                    selected_plan, probe_count = "empty", 0
-                elif use_probes:
-                    children = []
-                    child_keys = []
-                    for parent_id in parent_ids:
-                        probe = deepcopy(child_query)
-                        probe.partition_by = None
-                        probe.and_filter(BinaryExpr(
-                            ColumnExpr(relation.foreign_key), BinaryOp.Eq,
-                            ValueExpr(Value.from_any(parent_id))))
-                        assembly = _RelationAssembly(relation.foreign_key)
-                        loaded = (await self.query(context, request.derive(
-                            probe, load.name, load.operation).with_log_intent(intent_source, assembly))).rows
-                        children.extend(loaded)
-                        child_keys.extend(assembly.key(row) for row in loaded)
-                    selected_plan = "bounded_probes"
-                    probe_count = len(parent_ids)
-                else:
+                async def load_children():
+                    if not parent_ids:
+                        # Missing/NULL local keys have no relation membership.
+                        # Do not compile IN [] or accidentally load orphan rows.
+                        children, child_keys = [], []
+                        selected_plan, probe_count = "empty", 0
+                        return children, child_keys, selected_plan, probe_count
+                    if use_probes:
+                        children = []
+                        child_keys = []
+                        for parent_id in parent_ids:
+                            probe = deepcopy(child_query)
+                            probe.partition_by = None
+                            probe.and_filter(BinaryExpr(
+                                ColumnExpr(relation.foreign_key), BinaryOp.Eq,
+                                ValueExpr(Value.from_any(parent_id))))
+                            assembly = _RelationAssembly(relation.foreign_key)
+                            loaded = (await self.query(context, request.derive(
+                                probe, load.name, load.operation).with_log_intent(intent_source, assembly))).rows
+                            children.extend(loaded)
+                            child_keys.extend(assembly.key(row) for row in loaded)
+                        selected_plan = "bounded_probes"
+                        probe_count = len(parent_ids)
+                        return children, child_keys, selected_plan, probe_count
                     values = Value.List([Value.from_any(value) for value in parent_ids])
                     child_query.and_filter(BinaryExpr(
                         ColumnExpr(relation.foreign_key), BinaryOp.In, ValueExpr(values)))
@@ -915,8 +1051,13 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     children = (await self.query(context, request.derive(
                         child_query, load.name, load.operation).with_log_intent(intent_source, assembly))).rows
                     child_keys = [assembly.key(row) for row in children]
-                    selected_plan = "window" if limited else "batch"
+                    selected_plan = 'batch'
+                    if limited:
+                        selected_plan = 'window'
                     probe_count = 0
+                    return children, child_keys, selected_plan, probe_count
+
+                children, child_keys, selected_plan, probe_count = await load_children()
                 for child in children:
                     child.pop("__teaql_partition_rank", None)
                 buckets: Dict[Any, List[Dict[str, Any]]] = {}
@@ -937,16 +1078,33 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                             context, facet_request, child_desc))
                     # Preserve the provider's known FK even if target detail is
                     # filtered out. Unfetched properties are absent/NotLoaded.
-                    parent[load.name] = related if relation.is_many else (
-                        related[0] if related else
-                        {relation.foreign_key: key} if key is not None else None)
+                    def resolve_name():
+                        if relation.is_many:
+                            return related
+                        if related:
+                            return related[0]
+                        if key is not None:
+                            return {relation.foreign_key: key}
+                        return None
+
+                    parent[load.name] = resolve_name()
+                def limit_value():
+                    if limited:
+                        return child_query.slice.limit
+                    return 0
+
+                def probe_threshold():
+                    if threshold is not None:
+                        return threshold
+                    return -1
+
                 relation_scope.success({
                     "teaql.result.cardinality": len(children),
                     "teaql.relation.parent_count": len(parent_ids),
                     "teaql.relation.per_parent_limit": (
-                        child_query.slice.limit if limited else 0),
+                        limit_value()),
                     "teaql.relation.configured_probe_threshold": (
-                        threshold if threshold is not None else -1),
+                        probe_threshold()),
                     "teaql.relation.selected_plan": selected_plan,
                     "teaql.relation.probe_count": probe_count,
                 })
@@ -987,13 +1145,20 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             values = Value.List([Value.from_any(value) for value in parent_ids])
             child_query.and_filter(BinaryExpr(
                 ColumnExpr(relation.foreign_key), BinaryOp.In, ValueExpr(values)))
+            def aggregate_operation():
+                if child_query.aggregates[0].function == AggregateFunction.Count:
+                    return 'relation-count'
+                return 'aggregate'
+
             operation = aggregate.operation or QueryOperation(
-                'relation-count' if child_query.aggregates[0].function == AggregateFunction.Count else 'aggregate',
+                aggregate_operation(),
                 alias=aggregate.alias, relation=aggregate.relation_name)
             child_request = request.derive_aggregate(child_query, aggregate.relation_name, operation)
             rows = (await self.query(context, child_request.with_log_intent(intent_source))).rows
             child_desc = self.schema_provider.get_entity(relation.target_entity)
-            foreign_property = child_desc.property_by_name(relation.foreign_key) if child_desc else None
+            foreign_property = None
+            if child_desc:
+                foreign_property = child_desc.property_by_name(relation.foreign_key)
             if foreign_property and foreign_property.column_name_val != relation.foreign_key:
                 for row in rows:
                     if foreign_property.column_name_val in row:
@@ -1004,15 +1169,20 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 row = buckets.get(parent.get(relation.local_key))
                 if row is None:
                     parent[aggregate.alias] = self._empty_aggregate_value(aggregate.query)
-                elif aggregate.single_result:
-                    inner_alias = (child_query.aggregates[0].alias
-                                   if child_query.aggregates else aggregate.alias)
+                    continue
+                if aggregate.single_result:
+                    def resolve_inner_alias():
+                        if child_query.aggregates:
+                            return child_query.aggregates[0].alias
+                        return aggregate.alias
+
+                    inner_alias = (resolve_inner_alias())
                     parent[aggregate.alias] = row.get(inner_alias)
-                else:
-                    parent[aggregate.alias] = {
-                        key: value for key, value in row.items()
-                        if key != relation.foreign_key
-                    }
+                    continue
+                parent[aggregate.alias] = {
+                    key: value for key, value in row.items()
+                    if key != relation.foreign_key
+                }
 
     @staticmethod
     def _empty_aggregate_value(query: SelectQuery):
@@ -1021,7 +1191,12 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
         return None
 
     def _attach_empty_relation_aggregate(self, parents, aggregate, query):
-        value = self._empty_aggregate_value(query) if aggregate.single_result else {}
+        def resolve_value():
+            if aggregate.single_result:
+                return self._empty_aggregate_value(query)
+            return {}
+
+        value = resolve_value()
         for parent in parents:
             parent[aggregate.alias] = value
 
@@ -1036,22 +1211,32 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             def check(data):
                 if isinstance(data, MutationRequest):
                     check(data._data)
-                elif isinstance(data, list):
+                    return
+                if isinstance(data, list):
                     for child in data:
                         check(child)
-                elif not context.consume_mutation_checked(data):
+                    return
+                if not context.consume_mutation_checked(data):
                     context.check_and_fix_mutation(data)
             check(request._data)
         telemetry = telemetry_for_context(context)
+        def resolve_scope():
+            if context is not None:
+                return context.mutation_policy_execution(request)
+            return _NoopContextManager()
+
         scope = (
-            context.mutation_policy_execution(request)
-            if context is not None
-            else _NoopContextManager()
+            resolve_scope()
         )
         with scope:
             from teaql.runtime.log_privacy import _MutationIntentPrivacy
             def descriptor(name):
-                return self.schema_provider.get_entity(name) or (context.entity(name) if context else None)
+                def entity_descriptor():
+                    if context:
+                        return context.entity(name)
+                    return None
+
+                return self.schema_provider.get_entity(name) or (entity_descriptor())
             privacy = _MutationIntentPrivacy.capture(request, descriptor)
             session = getattr(context, '_graph_session', None)
             if session is not None:
@@ -1071,9 +1256,16 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             transaction = await self.transport.begin_sql()
             executor = SqlDataServiceExecutor(self.dialect, transaction, self.schema_provider)
             from teaql.runtime.audit import _CommittedAuditJournal
-            journal = _CommittedAuditJournal(context) if context is not None else None
+            journal = None
+            if context is not None:
+                journal = _CommittedAuditJournal(context)
             try:
-                result = await executor._mutate(journal.context if journal else context, request, privacy)
+                def journal_context():
+                    if journal:
+                        return journal.context
+                    return context
+
+                result = await executor._mutate(journal_context(), request, privacy)
                 await transaction.commit_sql()
             except BaseException:
                 if journal:
@@ -1085,19 +1277,21 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 except BaseException:
                     pass
                 raise
-            else:
-                if journal:
-                    await journal.committed()
-                return result
+            if journal:
+                await journal.committed()
+            return result
 
         req_data = request._data
         if isinstance(req_data, list):
             start = datetime.now()
             results = []
             for child in req_data:
-                child_request = (child.with_root_intent(request.intent)
-                    if isinstance(child, MutationRequest) else
-                    MutationRequest(child, comment=request.intent.comment))
+                def resolve_child_request():
+                    if isinstance(child, MutationRequest):
+                        return child.with_root_intent(request.intent)
+                    return MutationRequest(child, comment=request.intent.comment)
+
+                child_request = (resolve_child_request())
                 lineage = child_request.mutation_lineage
                 if (not isinstance(child_request._data, list) and lineage
                         and lineage[0].comment != request.intent.comment):
@@ -1134,15 +1328,25 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             None,
         )
         if isinstance(req_data, InsertCommand) and id_prop is not None:
-            allocator = context.internal_id_allocator() if context is not None else None
-            allocator = allocator if allocator is not None else self
-            if id_prop.name not in req_data.values:
-                req_data.values[id_prop.name] = Value.from_any(
-                    await allocator.next_id(req_data.entity)
-                )
-            else:
+            allocator = None
+            if context is not None:
+                allocator = context.internal_id_allocator()
+            def resolve_allocator():
+                if allocator is not None:
+                    return allocator
+                return self
+
+            allocator = resolve_allocator()
+            async def assign_id():
+                if id_prop.name not in req_data.values:
+                    req_data.values[id_prop.name] = Value.from_any(
+                        await allocator.next_id(req_data.entity)
+                    )
+                    return
                 await allocator.ensure_id_floor(
                     req_data.entity, int(req_data.values[id_prop.name].val))
+
+            await assign_id()
             version_prop = next((
                 prop for prop in getattr(entity_desc, "properties", [])
                 if getattr(prop, "_is_version", False)
@@ -1159,20 +1363,26 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 entity_id=getattr(target_id, 'val', target_id), comment=request.comment()),))
             
         try:
-            if isinstance(req_data, InsertCommand):
-                op = "insert"
-                compiled = self.dialect.compile_insert(entity_desc, req_data)
-            elif isinstance(req_data, UpdateCommand):
-                op = "update"
-                compiled = self.dialect.compile_update(entity_desc, req_data)
-            elif isinstance(req_data, DeleteCommand):
-                op = "delete"
-                compiled = self.dialect.compile_delete(entity_desc, req_data)
-            elif isinstance(req_data, RecoverCommand):
-                op = "recover"
-                compiled = self.dialect.compile_recover(entity_desc, req_data)
-            else:
+            def compile_statement():
+                if isinstance(req_data, InsertCommand):
+                    op = "insert"
+                    compiled = self.dialect.compile_insert(entity_desc, req_data)
+                    return op, compiled
+                if isinstance(req_data, UpdateCommand):
+                    op = "update"
+                    compiled = self.dialect.compile_update(entity_desc, req_data)
+                    return op, compiled
+                if isinstance(req_data, DeleteCommand):
+                    op = "delete"
+                    compiled = self.dialect.compile_delete(entity_desc, req_data)
+                    return op, compiled
+                if isinstance(req_data, RecoverCommand):
+                    op = "recover"
+                    compiled = self.dialect.compile_recover(entity_desc, req_data)
+                    return op, compiled
                 raise CompileError(SqlCompileError(f"unsupported mutation type: {type(req_data)}"))
+
+            op, compiled = compile_statement()
         except SqlCompileError as e:
             raise CompileError(e)
 
@@ -1191,8 +1401,13 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             statement.success()
         except BaseException as e:
             if 'statement' in locals(): statement.failure(e)
+            def failure_outcome():
+                if isinstance(e, asyncio.CancelledError):
+                    return 'cancelled'
+                return 'failure'
+
             self._record_statement(context, request, compiled, start, operation,
-                                   'cancelled' if isinstance(e, asyncio.CancelledError) else 'failure',
+                                   failure_outcome(),
                                    intent_privacy=privacy, correlation=getattr(locals().get('statement'), 'correlation', None))
             if isinstance(e, Exception):
                 raise TransportError(e) from e
@@ -1211,10 +1426,14 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 # SQLite lastrowid is a different key for BIGINT PRIMARY KEY;
                 # it is only an identity fallback when no assigned key exists.
                 assigned = req_data.values.get(id_prop.name)
-                if assigned is not None:
-                    generated_values[id_prop.name] = assigned
-                elif last_insert_id:
-                    generated_values[id_prop.name] = Value.val_u64(last_insert_id)
+                def record_id():
+                    if assigned is not None:
+                        generated_values[id_prop.name] = assigned
+                        return
+                    if last_insert_id:
+                        generated_values[id_prop.name] = Value.val_u64(last_insert_id)
+
+                record_id()
 
         id_prop = next(
             (
@@ -1224,20 +1443,22 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             None,
         )
         persisted_record = None
-        entity_id = generated_values.get(getattr(id_prop, 'name', 'id')) if id_prop else None
+        entity_id = None
+        if id_prop:
+            entity_id = generated_values.get(getattr(id_prop, 'name', 'id'))
         if entity_id is None:
             entity_id = getattr(req_data, 'id', None)
         if entity_id is None and id_prop is not None:
             entity_id = getattr(req_data, 'values', {}).get(id_prop.name)
         physically_deleted = isinstance(req_data, DeleteCommand) and not req_data.soft_delete
         if affected_rows > 0 and not physically_deleted and id_prop is not None and entity_id is not None:
+            def projected_column(p):
+                if p.column_name_val == p.name:
+                    return self.dialect.quote_ident(p.column_name_val)
+                return f'{self.dialect.quote_ident(p.column_name_val)} AS {self.dialect.quote_ident(p.name)}'
+
             columns = ", ".join(
-                self.dialect.quote_ident(p.column_name_val)
-                if p.column_name_val == p.name
-                else (
-                    f"{self.dialect.quote_ident(p.column_name_val)} AS "
-                    f"{self.dialect.quote_ident(p.name)}"
-                )
+                projected_column(p)
                 for p in entity_desc.properties
             )
             table = self.dialect.quote_ident(entity_desc.table_name_val)
@@ -1271,23 +1492,29 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
 
         if affected_rows > 0 and context is not None:
             from teaql.runtime.audit import AuditFieldChange, MutationAuditKind, RawAuditEvent
-            if isinstance(req_data, InsertCommand):
-                kind = MutationAuditKind.CREATED
-                entity_id = generated_values.get("id", req_data.values.get("id"))
-                changes = tuple(AuditFieldChange(name, None, value) for name, value in req_data.values.items())
-            elif isinstance(req_data, UpdateCommand):
-                kind = MutationAuditKind.UPDATED
-                entity_id = req_data.id
-                old_values = req_data.old_values or {}
-                changes = tuple(AuditFieldChange(name, old_values.get(name), value) for name, value in req_data.values.items())
-            elif isinstance(req_data, DeleteCommand):
-                kind = MutationAuditKind.DELETED
-                entity_id = req_data.id
-                changes = ()
-            else:
+            def audit_details():
+                if isinstance(req_data, InsertCommand):
+                    kind = MutationAuditKind.CREATED
+                    entity_id = generated_values.get("id", req_data.values.get("id"))
+                    changes = tuple(AuditFieldChange(name, None, value) for name, value in req_data.values.items())
+                    return kind, entity_id, changes
+                if isinstance(req_data, UpdateCommand):
+                    kind = MutationAuditKind.UPDATED
+                    entity_id = req_data.id
+                    old_values = req_data.old_values or {}
+                    changes = tuple(AuditFieldChange(name, old_values.get(name), value) for name, value in req_data.values.items())
+                    return kind, entity_id, changes
+                if isinstance(req_data, DeleteCommand):
+                    kind = MutationAuditKind.DELETED
+                    entity_id = req_data.id
+                    changes = ()
+                    return kind, entity_id, changes
                 kind = MutationAuditKind.RECOVERED
                 entity_id = req_data.id
                 changes = ()
+                return kind, entity_id, changes
+
+            kind, entity_id, changes = audit_details()
             await context.send_audit_event(RawAuditEvent(
                 kind,
                 req_data.entity,
@@ -1309,14 +1536,25 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
     def _record_readback(self, context, readback, source, write_metadata, started_at, rows, error, privacy=None, correlation=None):
         # A driver returning zero/multiple rows succeeded as SQL; validation of
         # the authoritative snapshot is a separate business failure.
-        outcome = ('success' if rows is not None else 'cancelled'
-                   if isinstance(error, asyncio.CancelledError) else 'failure')
+        def resolve_outcome():
+            if rows is not None:
+                return 'success'
+            if isinstance(error, asyncio.CancelledError):
+                return 'cancelled'
+            return 'failure'
+
+        outcome = (resolve_outcome())
+        def row_count():
+            if rows is not None:
+                return len(rows)
+            return None
+
         metadata = replace(write_metadata, operation=DataServiceOperation.Query,
             purpose='verify the persisted mutation result',
             started_at=started_at, ended_at=datetime.now(), execution_outcome=outcome,
             parameterized_sql=readback.sql, parameters=list(readback.params),
             parameter_log_policies=readback.parameter_log_policies, sql_origin=readback.sql_origin,
-            affected_rows=None, result_count=len(rows) if rows is not None else None,
+            affected_rows=None, result_count=row_count(),
             trace_chain=physical_readback_path(write_metadata.trace_chain))
         metadata._sql_correlation = correlation
         if context is None:
@@ -1529,14 +1767,18 @@ class SqlDataServiceTransaction(QueryExecutor, MutationExecutor):
         if context is not None:
             context._require_mutation_invocation()
             if context._graph_session is None:
-                if self._audit_journal is None:
-                    from teaql.runtime.audit import _CommittedAuditJournal
-                    self._audit_journal = _CommittedAuditJournal(context)
-                    self._audit_owner = context
-                    self._audit_journal.context._mutation_policy = context._mutation_policy.for_invocation()
-                    self._audit_journal.context._checked_mutations = set()
-                elif self._audit_owner is not context:
-                    raise RuntimeError('SQL transaction audit owner cannot change')
+                def deliver_audit():
+                    if self._audit_journal is None:
+                        from teaql.runtime.audit import _CommittedAuditJournal
+                        self._audit_journal = _CommittedAuditJournal(context)
+                        self._audit_owner = context
+                        self._audit_journal.context._mutation_policy = context._mutation_policy.for_invocation()
+                        self._audit_journal.context._checked_mutations = set()
+                        return
+                    if self._audit_owner is not context:
+                        raise RuntimeError('SQL transaction audit owner cannot change')
+
+                deliver_audit()
                 context = self._audit_journal.context
         executor = SqlDataServiceExecutor(self.dialect, self.transport, self.schema_provider)
         return await executor.mutate(context, request)

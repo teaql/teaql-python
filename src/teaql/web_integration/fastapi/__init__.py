@@ -78,7 +78,9 @@ def get_tea_context(request) -> UserContext:
         context.set_trace_id(trace_id)
         
     forwarded = request.headers.get("X-Forwarded-For")
-    client_ip = forwarded.split(",")[0].strip() if forwarded else None
+    client_ip = None
+    if forwarded:
+        client_ip = forwarded.split(',')[0].strip()
     
     user_agent = request.headers.get("User-Agent")
     

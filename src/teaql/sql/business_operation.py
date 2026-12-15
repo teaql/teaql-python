@@ -27,7 +27,9 @@ async def lookup(transport, scope, operation, key):
         "WHERE scope = ? AND operation = ? AND idempotency_key = ?",
         [Value.from_any(value) for value in (scope, operation, key)],
     ))
-    return rows[0] if rows else None
+    if rows:
+        return rows[0]
+    return None
 
 
 async def store(transport, scope, operation, key, fingerprint, result, actor):

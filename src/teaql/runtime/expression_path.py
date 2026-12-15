@@ -18,7 +18,12 @@ class ExpressionPath:
         return self._append(f"{method}()", self.location.property(name))
 
     def index(self, index: int, first: bool = False) -> ExpressionPath:
-        return self._append("first()" if first else f"get({index})", self.location.index(index))
+        def step_name():
+            if first:
+                return 'first()'
+            return f'get({index})'
+
+        return self._append(step_name(), self.location.index(index))
 
     def operation(self, call: str) -> ExpressionPath:
         return self._append(call, self.location)
@@ -27,26 +32,45 @@ class ExpressionPath:
         return replace(self, location=location, steps=self.steps + ((call, location),))
 
     def mark_missing(self) -> ExpressionPath:
-        return self if self.missing is not None else replace(self, missing=len(self.steps) - 1)
+        if self.missing is not None:
+            return self
+        return replace(self, missing=len(self.steps) - 1)
 
     def with_failure_from(self, failed: ExpressionPath) -> ExpressionPath:
         return replace(self, missing=failed.missing)
 
     def render(self, broken: bool = False) -> str:
+        def marker(index):
+            if broken and index == self.missing:
+                return '<broken>'
+            return ''
+
         return self.root_expression + "".join(
-            f".{call}" + ("<broken>" if broken and index == self.missing else "")
+            f".{call}" + (marker(index))
             for index, (call, _) in enumerate(self.steps)
         )
 
     def diagnostic(self, fallback: str) -> dict:
-        failure = self.location if self.missing is None else self.steps[self.missing][1]
-        last = failure.segments[-1] if failure.segments else None
+        def resolve_failure():
+            if self.missing is None:
+                return self.location
+            return self.steps[self.missing][1]
+
+        failure = resolve_failure()
+        last = None
+        if failure.segments:
+            last = failure.segments[-1]
         location = self._wire_location(failure)
+        def last_property():
+            if last and last[0] == 'property':
+                return last[1]
+            return fallback
+
         return {
             "code": "NOT_LOADED",
             "location": location,
             "instancePath": failure.instance_path_for(self.profile),
-            "breakPoint": last[1] if last and last[0] == "property" else fallback,
+            "breakPoint": last_property(),
             "attemptedLocation": self._wire_location(self.location),
             "attemptedInstancePath": self.location.instance_path_for(self.profile),
             "breakPointIndex": max(0, len(failure.segments) - 1),
@@ -57,8 +81,13 @@ class ExpressionPath:
 
     @staticmethod
     def _wire_location(location: ObjectLocation) -> list[dict]:
+        def segment_key(kind):
+            if kind == 'index':
+                return 'index'
+            return 'name'
+
         return [
-            {"kind": kind, "index" if kind == "index" else "name": value}
+            {"kind": kind, segment_key(kind): value}
             for kind, value in location.segments
         ]
 
@@ -68,8 +97,13 @@ class TeaQLNotLoadedError(RuntimeError):
         self.path = path
         self.break_point = break_point
         wire = self.to_wire()
+        def segment_value(segment):
+            if segment['kind'] == 'index':
+                return segment['index']
+            return segment['name']
+
         location = ObjectLocation(tuple(
-            (segment["kind"], segment["index"] if segment["kind"] == "index" else segment["name"])
+            (segment["kind"], segment_value(segment))
             for segment in wire["location"]
         ))
         super().__init__(

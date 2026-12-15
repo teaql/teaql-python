@@ -38,25 +38,50 @@ class QueryRequest:
 
     def __init__(self, query: SelectQuery, trace_chain=None, _comment=_UNSET, _purpose=_UNSET,
                  *, _origin_entity=None, _binding=None):
-        comment = getattr(query, 'comment_text', None) if _comment is self._UNSET else _comment
-        purpose = getattr(query, 'purpose_text', None) if _purpose is self._UNSET else _purpose
+        def resolve_comment():
+            if _comment is self._UNSET:
+                return getattr(query, 'comment_text', None)
+            return _comment
+
+        comment = resolve_comment()
+        def resolve_purpose():
+            if _purpose is self._UNSET:
+                return getattr(query, 'purpose_text', None)
+            return _purpose
+
+        purpose = resolve_purpose()
         self.__intent = QueryIntent(comment, purpose)
         previous = _owner_for(query)
-        if _binding is not None:
-            if (not isinstance(_binding, tuple) or len(_binding) != 2
-                    or _binding[0] is not _BIND_REQUEST or not isinstance(_binding[1], _RequestOwner)):
-                raise ValueError('QUERY_REQUEST_OWNERSHIP_INVALID: request binding is runtime-owned')
-            self.__owner = _binding[1]
-        elif previous is not None and previous.intent == self.__intent:
-            self.__owner = previous
-        else:
+        def bind_owner():
+            if _binding is not None:
+                if (not isinstance(_binding, tuple) or len(_binding) != 2
+                        or _binding[0] is not _BIND_REQUEST or not isinstance(_binding[1], _RequestOwner)):
+                    raise ValueError('QUERY_REQUEST_OWNERSHIP_INVALID: request binding is runtime-owned')
+                self.__owner = _binding[1]
+                return
+            if previous is not None and previous.intent == self.__intent:
+                self.__owner = previous
+                return
             self.__owner = _RequestOwner(None, query.entity, self.__intent.comment, self.__intent)
-        self.__origin_entity = (_origin_entity if _origin_entity is not None else
-            self.parent_request.origin_entity if self.parent_request is not None else self.request_name)
+
+        bind_owner()
+        def resolve_origin_entity():
+            if _origin_entity is not None:
+                return _origin_entity
+            if self.parent_request is not None:
+                return self.parent_request.origin_entity
+            return self.request_name
+
+        self.__origin_entity = (resolve_origin_entity())
         self.query = deepcopy(query)
         self.query.comment_text = self.intent.comment
         self.query.purpose_text = self.intent.purpose
-        self.trace_chain = deepcopy(trace_chain) if trace_chain is not None else list(deepcopy(self.__owner.source))
+        def resolve_trace_chain():
+            if trace_chain is not None:
+                return deepcopy(trace_chain)
+            return list(deepcopy(self.__owner.source))
+
+        self.trace_chain = resolve_trace_chain()
         self.__owner = replace(self.__owner, source=tuple(deepcopy(self.trace_chain)))
         _retain_owner(self.query, self.__owner)
 
@@ -165,12 +190,22 @@ class QueryRequest:
             raise ValueError('QUERY_COUNT_ALIAS_INVALID: alias must be a string')
         if operation is not None and operation.alias is not None and operation.alias != alias:
             raise ValueError('QUERY_OPERATION_ALIAS_MISMATCH: count descriptor and result alias differ')
-        return self.derive_operation(self.query.for_exact_count('__teaql_total' if alias is None else alias),
+        def count_alias():
+            if alias is None:
+                return '__teaql_total'
+            return alias
+
+        return self.derive_operation(self.query.for_exact_count(count_alias()),
             operation or QueryOperation('named-count', alias=alias))
 
     def derive_child(self, query, relation=None):
         comment = getattr(query, 'comment_text', None)
-        return self._child(query, 'load ' + query.entity if comment is None else comment, relation=relation)
+        def load_comment():
+            if comment is None:
+                return 'load ' + query.entity
+            return comment
+
+        return self._child(query, load_comment(), relation=relation)
 
     def derive(self, query, relation, operation=None):
         parent = self.derive_operation(self.query, operation or QueryOperation('relation-select', relation=relation))
@@ -179,10 +214,12 @@ class QueryRequest:
     def derive_aggregate(self, query, relation, operation):
         """Anonymous aggregate work executes its operation, not a value load."""
         facet = self.parent_request
-        if facet is not None and facet.operation is not None and facet.operation.kind == 'facet':
-            branch = facet.derive_helper(query, 'aggregate ' + facet.operation.relation)
-        else:
-            branch = self.derive_operation(query, operation)
+        def aggregate_branch():
+            if facet is not None and facet.operation is not None and facet.operation.kind == 'facet':
+                return facet.derive_helper(query, 'aggregate ' + facet.operation.relation)
+            return self.derive_operation(query, operation)
+
+        branch = aggregate_branch()
         branch.trace_chain = [*deepcopy(self.trace_chain), TraceNode(
             kind='relation', name=relation, comment=f'{self.query.entity}.{relation}')]
         branch.__owner = replace(branch.__owner, source=tuple(deepcopy(branch.trace_chain)))
@@ -190,7 +227,9 @@ class QueryRequest:
         branch._log_intent_queries = (*getattr(self, '_log_intent_queries', ()), self.query)
         if hasattr(self, '_log_intent_source'):
             branch._log_intent_source = self._log_intent_source
-        return branch if query.comment_text is None else branch.derive_child(query)
+        if query.comment_text is None:
+            return branch
+        return branch.derive_child(query)
 
     def with_log_intent(self, source, assembly=None):
         self._log_intent_source = source

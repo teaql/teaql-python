@@ -98,7 +98,12 @@ class EntityDescriptor:
         return next((prop for prop in self.properties if prop.name == name), None)
 
     def audit_mask_fields(self, fields):
-        self.audit_mask_fields_val = list(fields) if fields is not None else []
+        def resolve_audit_mask_fields_val():
+            if fields is not None:
+                return list(fields)
+            return []
+
+        self.audit_mask_fields_val = resolve_audit_mask_fields_val()
         self.audit_mask_fields_declared = fields is not None
         return self
 

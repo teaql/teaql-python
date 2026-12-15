@@ -38,11 +38,15 @@ class SafeExpression(Generic[R, T]):
 
     def or_if_null(self, default_value: T) -> T:
         val = self.eval()
-        return val if val is not None else default_value
+        if val is not None:
+            return val
+        return default_value
 
     def or_else_with(self, default_value_fn: Callable[[], T]) -> T:
         val = self.eval()
-        return val if val is not None else default_value_fn()
+        if val is not None:
+            return val
+        return default_value_fn()
 
     def or_else_throw(self, error_fn: Callable[[], E]) -> T:
         val = self.eval()

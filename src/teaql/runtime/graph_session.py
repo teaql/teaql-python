@@ -95,7 +95,12 @@ class GraphMutationSession:
         self._require_active()
         if not isinstance(scope, TraceScope) or scope._owner is not self._owner:
             raise ValueError('graph trace scope belongs to another invocation')
-        specific = ledger.trace_chain(key) if ledger is not None and key is not None else ()
+        def resolve_specific():
+            if ledger is not None and key is not None:
+                return ledger.trace_chain(key)
+            return ()
+
+        specific = resolve_specific()
         return MutationRequest(command, comment=self.intent.comment).with_mutation_lineage(
             specific or scope.recover())
 
@@ -115,8 +120,8 @@ class GraphMutationSession:
         self._require_active()
         if self.context._context_transaction is None:
             self.after_commit(action)
-        else:
-            self._readback_actions.append(action)
+            return
+        self._readback_actions.append(action)
 
     def stage_saved_state(self):
         self._require_active()

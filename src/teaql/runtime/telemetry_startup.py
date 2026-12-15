@@ -62,7 +62,12 @@ _announced = set()
 
 def default_telemetry(environment=None):
     from .telemetry import NOOP_RUNTIME_TELEMETRY
-    config = TelemetryConfiguration.read(os.environ if environment is None else environment)
+    def environment_values():
+        if environment is None:
+            return os.environ
+        return environment
+
+    config = TelemetryConfiguration.read(environment_values())
     with _lock:
         if config.message not in _announced:
             _announced.add(config.message)

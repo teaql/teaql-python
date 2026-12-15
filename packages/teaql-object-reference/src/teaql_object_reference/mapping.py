@@ -70,18 +70,24 @@ class ObjectReferenceJSON:
         token = None
         for name, raw in pairs:
             field = fields.get(names.get(name))
-            if name == self.member:
-                kind, token = self.member, raw
-            elif field is not None and field.kind in ("id", "version"):
-                kind = field.kind
-            else:
+            if name != self.member and (field is None or field.kind not in ("id", "version")):
                 continue
+            kind = self.member
+            if name == self.member:
+                token = raw
+            if name != self.member:
+                kind = field.kind
             if kind in seen:
                 self.fail("REFERENCE_DUPLICATE_MEMBER", location, pointer)
             seen.add(kind)
         if "id" in seen or "version" in seen:
             self.fail("REFERENCE_RAW_IDENTITY", location, pointer)
-        mode = self._mode(location) if callable(self._mode) else self._mode
+        def resolve_mode():
+            if callable(self._mode):
+                return self._mode(location)
+            return self._mode
+
+        mode = resolve_mode()
         if not isinstance(mode, InputMode):
             self.fail("REFERENCE_INPUT_MODE", location, pointer)
         if self.member not in seen:
@@ -106,8 +112,18 @@ class ObjectReferenceJSON:
 
     def dumps(self, entity_type, value, *, many=False, profile=None, location=None):
         schema = entity_type._teaql_json_schema
-        root = ObjectLocation() if location is None else location
-        self.check_schema(schema, root, root.instance_path_for(JsonFieldNamingProfile.parse(profile) if isinstance(profile, str) else profile or schema.profile))
+        def resolve_root():
+            if location is None:
+                return ObjectLocation()
+            return location
+
+        root = resolve_root()
+        def naming_profile():
+            if isinstance(profile, str):
+                return JsonFieldNamingProfile.parse(profile)
+            return profile or schema.profile
+
+        self.check_schema(schema, root, root.instance_path_for(naming_profile()))
         if many and not isinstance(value, (tuple, list)):
             raise TypeError("Expected a collection of declared entities")
 
@@ -115,12 +131,29 @@ class ObjectReferenceJSON:
             if not isinstance(item, entity_type):
                 raise TypeError("Expected declared entity")
             snapshot = getattr(item, "_teaql_json_view", None)
-            return snapshot({}) if snapshot is not None else item
-        values = [view(item) for item in value] if many else view(value)
+            if snapshot is not None:
+                return snapshot({})
+            return item
+        def resolve_values():
+            if many:
+                return [view(item) for item in value]
+            return view(value)
+
+        values = resolve_values()
         return schema.dumps(values, mapping=self, many=many, profile=profile, location=root)
 
     def loads(self, entity_type, text, *, many=False, profile=None, location=None):
         schema = entity_type._teaql_json_schema
-        root = ObjectLocation() if location is None else location
-        self.check_schema(schema, root, root.instance_path_for(JsonFieldNamingProfile.parse(profile) if isinstance(profile, str) else profile or schema.profile))
+        def resolve_root():
+            if location is None:
+                return ObjectLocation()
+            return location
+
+        root = resolve_root()
+        def naming_profile():
+            if isinstance(profile, str):
+                return JsonFieldNamingProfile.parse(profile)
+            return profile or schema.profile
+
+        self.check_schema(schema, root, root.instance_path_for(naming_profile()))
         return schema.loads(entity_type, text, mapping=self, many=many, profile=profile, location=root)

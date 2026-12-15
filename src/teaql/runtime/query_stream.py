@@ -48,13 +48,16 @@ class TypedStream:
         self.scopes.append(scope)
 
     def _activate(self):
-        if self.scope is None:
-            self.scope = start_runtime_operation(telemetry_for_context(self.context), RuntimeOperation(
-                'query', self.request.query.entity + '.stream', {'teaql.entity.type': self.request.query.entity}))
-            self.scopes.append(self.scope)
-        else:
+        def activate_scope():
+            if self.scope is None:
+                self.scope = start_runtime_operation(telemetry_for_context(self.context), RuntimeOperation(
+                    'query', self.request.query.entity + '.stream', {'teaql.entity.type': self.request.query.entity}))
+                self.scopes.append(self.scope)
+                return
             for scope in self.scopes:
                 scope.activate()
+
+        activate_scope()
         return _active_stream.set((self, asyncio.current_task()))
 
     def _deactivate(self, token):
@@ -102,10 +105,13 @@ class TypedStream:
                 await self._close_cursor()
             except BaseException:
                 pass  # Preserve the original source/hydration/cancellation error.
-            if isinstance(error, asyncio.CancelledError):
-                self.scope.cancelled({'teaql.result.cardinality': self.delivered})
-            else:
+            def record_failure(error):
+                if isinstance(error, asyncio.CancelledError):
+                    self.scope.cancelled({'teaql.result.cardinality': self.delivered})
+                    return
                 self.scope.failure(error)
+
+            record_failure(error)
             raise
         finally:
             self._deactivate(token)

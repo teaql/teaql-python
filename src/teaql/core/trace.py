@@ -24,12 +24,31 @@ def canonical_sql_trace_path(source: Iterable[TraceNode], backend: str,
         return deepcopy([node for node in nodes if _kind(node) not in intent_kinds])
     root = next((trace_name(node) for node in nodes if trace_name(node).strip()), 'unknown')
     query = operation.lower() == 'select'
-    entity = root if query else next((trace_name(node) for node in reversed(nodes)
-                                     if _kind(node) == 'entity' and trace_name(node).strip()), root)
-    return [TraceNode(kind='operation', name=root, comment='query' if query else 'mutation'),
-            TraceNode(kind='request' if query else 'entity', name=entity),
+    def resolve_entity():
+        if query:
+            return root
+        return next((trace_name(node) for node in reversed(nodes) if _kind(node) == 'entity' and trace_name(node).strip()), root)
+
+    entity = resolve_entity()
+    def trace_kind():
+        if query:
+            return 'query'
+        return 'mutation'
+
+    def node_kind():
+        if query:
+            return 'request'
+        return 'entity'
+
+    def provider_name():
+        if backend and backend.strip():
+            return backend
+        return 'unknown'
+
+    return [TraceNode(kind='operation', name=root, comment=trace_kind()),
+            TraceNode(kind=node_kind(), name=entity),
             *deepcopy([node for node in nodes if _kind(node) == 'relation']),
-            TraceNode(kind='provider', name=backend if backend and backend.strip() else 'unknown'),
+            TraceNode(kind='provider', name=provider_name()),
             TraceNode(kind='sql', name=operation.lower())]
 
 
@@ -52,10 +71,12 @@ def physical_readback_path(write_path: Iterable[TraceNode]) -> List[TraceNode]:
         kind = _kind(node)
         if kind == 'operation':
             result.append(replace(node, comment='query'))
-        elif kind == 'entity':
+            continue
+        if kind == 'entity':
             result.append(TraceNode(kind='request', name=root))
-        elif kind == 'sql':
+            continue
+        if kind == 'sql':
             result.append(replace(node, name='select', comment=''))
-        else:
-            result.append(deepcopy(node))
+            continue
+        result.append(deepcopy(node))
     return result

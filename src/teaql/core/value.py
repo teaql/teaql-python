@@ -175,7 +175,9 @@ class Value:
         raw = self._data
         # A type hint must not authorize bool, text or floating-point coercion.
         if type(raw) is int:
-            return raw if minimum <= raw <= maximum else None
+            if minimum <= raw <= maximum:
+                return raw
+            return None
         if isinstance(raw, Decimal) and raw.is_finite() and minimum <= raw <= maximum:
             # Check range before conversion: an arbitrary exponent must not
             # allocate an enormous Python int. Decimal comparison is exact.
@@ -284,10 +286,15 @@ class Value:
             return self._data.isoformat()
         if isinstance(self._data, Timestamp):
             return self._data.millis
+        def json_value(item):
+            if isinstance(item, Value):
+                return item.to_json_value()
+            return item
+
         if isinstance(self._data, dict):
-            return {k: v.to_json_value() if isinstance(v, Value) else v for k, v in self._data.items()}
+            return {k: json_value(v) for k, v in self._data.items()}
         if isinstance(self._data, list):
-            return [v.to_json_value() if isinstance(v, Value) else v for v in self._data]
+            return [json_value(v) for v in self._data]
         return None
     @classmethod
     def ValText(cls, v): return cls(v)

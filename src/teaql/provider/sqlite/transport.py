@@ -56,26 +56,42 @@ class SqliteTransport(SqlTransactionTransport):
                 raise ValueError("nonfinite SQLite floating-point parameter")
             if v._data is None:
                 res.append(None)
-            elif isinstance(v._data, bool):
-                res.append(1 if v._data else 0)
-            elif isinstance(v._data, Decimal):
+                continue
+            if isinstance(v._data, bool):
+                def bool_value():
+                    if v._data:
+                        return 1
+                    return 0
+
+                res.append(bool_value())
+                continue
+            if isinstance(v._data, Decimal):
                 res.append(decimal_text(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
                 res.append(json.dumps(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Time or isinstance(v._data, time):
-                res.append(v._data.isoformat() if isinstance(v._data, time) else str(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Date or isinstance(v._data, date):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Time or isinstance(v._data, time):
+                def encode_time():
+                    if isinstance(v._data, time):
+                        return v._data.isoformat()
+                    return str(v._data)
+
+                res.append(encode_time())
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Date or isinstance(v._data, date):
                 if hasattr(v._data, "strftime"):
                     res.append(v._data.strftime("%Y-%m-%d"))
-                else:
-                    res.append(str(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
+                    continue
+                res.append(str(v._data))
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
                 if hasattr(v._data, "millis"):
                     res.append(v._data.millis)
-                else:
-                    res.append(int(v._data))
-            else:
-                res.append(v._data)
+                    continue
+                res.append(int(v._data))
+                continue
+            res.append(v._data)
         return tuple(res)
         
     def _decode_value(self, val: Any) -> Any:
@@ -105,7 +121,9 @@ class SqliteTransport(SqlTransactionTransport):
             return
         definitions = await self.fetch_all_sql(CompiledQuery(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [Value.Text(table)]))
-        definition = definitions[0]["sql"] if definitions else ""
+        definition = ''
+        if definitions:
+            definition = definitions[0]['sql']
         for prop in properties:
             name = prop.column_name_val
             escaped = re.escape(name)
@@ -214,12 +232,11 @@ class _SqliteTransaction(SqlTransactionTransportTx):
             except BaseException:
                 pass
             raise
-        else:
-            try:
-                await self._close()
-            except BaseException as failure:
-                from teaql.runtime.graph_session import GraphCommittedError
-                raise GraphCommittedError((failure,)) from None
+        try:
+            await self._close()
+        except BaseException as failure:
+            from teaql.runtime.graph_session import GraphCommittedError
+            raise GraphCommittedError((failure,)) from None
 
     async def rollback_sql(self) -> None:
         if self._closed:

@@ -49,7 +49,12 @@ class LoadedScalarSnapshots:
         cls._values[entity] = deepcopy(values)
         cls._origins[entity] = origin
         key = getattr(entity, '_teaql_entity_key', None)
-        cls._owners[entity] = key() if callable(key) else None
+        def resolve_owners_entity():
+            if callable(key):
+                return key()
+            return None
+
+        cls._owners[entity] = resolve_owners_entity()
 
     @classmethod
     def values(cls, entity):
@@ -65,7 +70,9 @@ class LoadedScalarSnapshots:
         if cls.origin(entity) is not EntityCreationState.HYDRATED:
             return None
         value = cls._values.get(entity, {}).get('version')
-        return value.val if isinstance(value, Value) and type(value.val) is int else None
+        if isinstance(value, Value) and type(value.val) is int:
+            return value.val
+        return None
 
     @classmethod
     def restore(cls, entity, values, *, origin=EntityCreationState.HYDRATED):

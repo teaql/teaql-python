@@ -27,8 +27,13 @@ class SmartList(List[T], Generic[T]):
         if total_count is not None and (isinstance(total_count, bool)
                 or not isinstance(total_count, int) or total_count < 0):
             raise ValueError("total_count must be an exact non-negative integer")
+        def copy_facet(facet):
+            if isinstance(facet, SmartList):
+                return deepcopy(facet)
+            return SmartList(facet)
+
         self.facets: Dict[str, SmartList[Dict[str, Any]]] = {
-            name: deepcopy(facet) if isinstance(facet, SmartList) else SmartList(facet)
+            name: copy_facet(facet)
             for name, facet in (facets or {}).items()
         }
         self.total_count = total_count
@@ -47,7 +52,9 @@ class SmartList(List[T], Generic[T]):
         return self._is_loaded
 
     def total_count_or_len(self) -> int:
-        return self.total_count if self.total_count is not None else len(self)
+        if self.total_count is not None:
+            return self.total_count
+        return len(self)
 
     @property
     def data(self) -> 'SmartList[T]':
@@ -85,18 +92,22 @@ class SmartList(List[T], Generic[T]):
             item_key = key(item)
             if item_key in positions:
                 self[positions[item_key]] = item
-            else:
-                positions[item_key] = len(self)
-                self.append(item)
+                continue
+            positions[item_key] = len(self)
+            self.append(item)
 
     def identity_map(self, key: Callable[[T], K]) -> Dict[K, T]:
         return {key(item): item for item in self}
 
     def first(self) -> Any:
-        return self[0] if self else None
+        if self:
+            return self[0]
+        return None
 
     def last(self) -> Any:
-        return self[-1] if self else None
+        if self:
+            return self[-1]
+        return None
 
     def is_empty(self) -> bool:
         return len(self) == 0
@@ -132,14 +143,29 @@ def group_by(lst: SmartList, key_func) -> Dict[Any, List[Any]]:
 
 def into_records(lst: SmartList) -> List[Dict[str, Any]]:
     # Assuming the elements are entities with a .values dict or similar, or they are just dicts
-    return [x.values if hasattr(x, 'values') else dict(x) for x in lst.data]
+    def row_values(x):
+        if hasattr(x, 'values'):
+            return x.values
+        return dict(x)
+
+    return [row_values(x) for x in lst.data]
 
 def ids(lst: SmartList) -> List[Any]:
     # Assuming elements have a .get('id') or similar
-    return [x.get('id') if isinstance(x, dict) else getattr(x, 'id', None) for x in lst.data]
+    def row_id(x):
+        if isinstance(x, dict):
+            return x.get('id')
+        return getattr(x, 'id', None)
+
+    return [row_id(x) for x in lst.data]
 
 def map_by_id(lst: SmartList) -> Dict[Any, Any]:
     return {identifier: item for identifier, item in zip(ids(lst), lst) if identifier is not None}
 
 def versions(lst: SmartList) -> List[Any]:
-    return [x.get('version') if isinstance(x, dict) else getattr(x, 'version', None) for x in lst.data]
+    def row_version(x):
+        if isinstance(x, dict):
+            return x.get('version')
+        return getattr(x, 'version', None)
+
+    return [row_version(x) for x in lst.data]

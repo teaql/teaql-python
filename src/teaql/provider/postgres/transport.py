@@ -16,15 +16,17 @@ class PostgresTransport(SqlTransactionTransport):
         for v in params:
             if v._data is None:
                 res.append(None)
-            elif getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
                 res.append(json.dumps(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
                 if hasattr(v._data, "millis"):
                     res.append(datetime.fromtimestamp(v._data.millis / 1000.0, tz=timezone.utc))
-                else:
-                    res.append(v._data)
-            else:
+                    continue
                 res.append(v._data)
+                continue
+            res.append(v._data)
         return tuple(res)
         
     def _decode_value(self, val: Any) -> Any:
@@ -81,10 +83,14 @@ class PostgresTransport(SqlTransactionTransport):
             status = await conn.execute(sql, *params)
             # status typically like 'INSERT 0 1' or 'UPDATE 1'
             affected_rows = 0
-            if status.startswith("UPDATE ") or status.startswith("DELETE "):
-                affected_rows = int(status.split(" ")[1])
-            elif status.startswith("INSERT "):
-                affected_rows = int(status.split(" ")[2])
+            def count_affected(affected_rows):
+                if status.startswith("UPDATE ") or status.startswith("DELETE "):
+                    return int(status.split(" ")[1])
+                if status.startswith("INSERT "):
+                    return int(status.split(" ")[2])
+                return affected_rows
+
+            affected_rows = count_affected(affected_rows)
             return affected_rows, 0
         finally:
             await conn.close()

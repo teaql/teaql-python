@@ -25,8 +25,12 @@ def parse_decimal(value):
     if not result.is_finite():
         raise ValueError("invalid SQLite exact Decimal")
     sign, digits, exponent = result.as_tuple()
-    plain_chars = (len(digits) + exponent if exponent >= 0 else
-                   max(len(digits) + 1, 2 - exponent)) + sign
+    def decimal_width():
+        if exponent >= 0:
+            return len(digits) + exponent
+        return max(len(digits) + 1, 2 - exponent)
+
+    plain_chars = (decimal_width()) + sign
     if plain_chars > MAX_PLAIN_CHARS:
         raise ValueError("SQLite exact Decimal exceeds bounded precision domain")
     return result
@@ -71,7 +75,9 @@ class _DecimalSum:
             self.total = parse_decimal(self.total + amount)
 
     def finalize(self):
-        return None if self.total is None else str(self.total)
+        if self.total is None:
+            return None
+        return str(self.total)
 
 
 class DecimalConnection(sqlite3.Connection):

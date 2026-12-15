@@ -11,7 +11,12 @@ from .i18n import CheckException, CheckResult, ObjectLocation
 
 
 def _identity(value):
-    raw = value.val if isinstance(value, Value) else value
+    def resolve_raw():
+        if isinstance(value, Value):
+            return value.val
+        return value
+
+    raw = resolve_raw()
     if isinstance(raw, Mapping):
         return raw.get("id")
     return getattr(raw, "id", raw)

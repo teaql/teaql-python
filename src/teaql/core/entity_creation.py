@@ -33,8 +33,9 @@ class EntityCreationState(Enum):
             return
         if action == "Create":
             self.require_reserved(identity)
-        elif (action not in ("Update", "Delete") or self is not EntityCreationState.HYDRATED or not _positive_identity(identity)
-              or type(persisted_version) is not int):
+            return
+        if (action not in ("Update", "Delete") or self is not EntityCreationState.HYDRATED or not _positive_identity(identity)
+                      or type(persisted_version) is not int):
             raise EntityCreationError()
         # Persisted tombstones/exhausted values still have read provenance.
         # The shared version validator owns their precise lifecycle errors.

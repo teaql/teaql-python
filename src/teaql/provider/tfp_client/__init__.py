@@ -128,8 +128,12 @@ class TeaQLFederalClient:
             error = response.json()
         except ValueError:
             error = {}
-        code = error.get("code", "TFP_EXECUTION_FAILED") if isinstance(error, dict) else "TFP_EXECUTION_FAILED"
-        message = error.get("message", "TFP request failed") if isinstance(error, dict) else "TFP request failed"
+        code = 'TFP_EXECUTION_FAILED'
+        if isinstance(error, dict):
+            code = error.get('code', 'TFP_EXECUTION_FAILED')
+        message = 'TFP request failed'
+        if isinstance(error, dict):
+            message = error.get('message', 'TFP request failed')
         raise TfpError(str(code), str(message), response.status_code)
 
 
@@ -170,13 +174,23 @@ class TfpHttpProvider(DataService):
         request.validate()
         if context is not None and not context.consume_mutation_checked(request._data):
             context.check_and_fix_mutation(request._data)
-        scope = context.mutation_policy_execution(request) if context is not None else nullcontext()
+        def resolve_scope():
+            if context is not None:
+                return context.mutation_policy_execution(request)
+            return nullcontext()
+
+        scope = resolve_scope()
         with scope:
             started_at = datetime.now()
             federal = _mutation_request(request)
             data = await self.federal_client.execute_mutation(federal)
             records = data.get("data") or []
-            generated = records[0] if records else {}
+            def resolve_generated():
+                if records:
+                    return records[0]
+                return {}
+
+            generated = resolve_generated()
             affected = int(data.get("affectedRows", 0))
             operation = {
                 "Create": DataServiceOperation.Insert,
@@ -248,11 +262,26 @@ def _query_request(request: QueryRequest) -> FederalQuery:
     )
     if unsupported:
         raise TfpError("TFP_INVALID_REQUEST", "query uses features outside canonical TFP v1")
+    def filter_expression():
+        if query.filter_expr:
+            return _encode_expr(query.filter_expr)
+        return None
+
+    def row_limit():
+        if query.slice:
+            return query.slice.limit
+        return None
+
+    def row_offset():
+        if query.slice:
+            return query.slice.offset
+        return None
+
     return FederalQuery(
         entity=query.entity,
-        filter_condition=_encode_expr(query.filter_expr) if query.filter_expr else None,
-        limit=query.slice.limit if query.slice else None,
-        offset=query.slice.offset if query.slice else None,
+        filter_condition=filter_expression(),
+        limit=row_limit(),
+        offset=row_offset(),
         order_items=[{"field": item.field_name, "direction": item.direction.name}
                      for item in query.order_by_items if item.expr is None],
         select_items=list(query.projection), group_by_items=list(query.group_by_items),
@@ -282,7 +311,9 @@ def _mutation_request(request: MutationRequest) -> FederalMutation:
 
 def _encode_expr(expr: Expr) -> Dict[str, Any]:
     if isinstance(expr, AndExpr) or isinstance(expr, OrExpr):
-        operator = "$and" if isinstance(expr, AndExpr) else "$or"
+        operator = '$or'
+        if isinstance(expr, AndExpr):
+            operator = '$and'
         if not expr.exprs:
             raise TfpError("TFP_INVALID_REQUEST", "logical expression requires operands")
         return {operator: [_encode_expr(value) for value in expr.exprs]}
@@ -326,7 +357,8 @@ def _reject_trusted_fields(value: Any, path: str = "$") -> None:
             if key in forbidden:
                 raise TfpError("TFP_FORBIDDEN_FIELD", f"server-owned field at {path}.{key}")
             _reject_trusted_fields(child, f"{path}.{key}")
-    elif isinstance(value, list):
+        return
+    if isinstance(value, list):
         for index, child in enumerate(value):
             _reject_trusted_fields(child, f"{path}[{index}]")
 

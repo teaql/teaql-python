@@ -33,7 +33,9 @@ class SqliteDialect(SqlDialect):
         if function_name not in ("SUM", "MIN", "MAX"):
             raise InvalidFunctionArgumentsError(
                 f"SQLite exact Decimal {function_name} requires an explicit precision policy")
-        function = "teaql_decimal_sum" if function_name == "SUM" else function_name
+        function = 'teaql_decimal_sum'
+        if not (function_name == 'SUM'):
+            function = function_name
         field = self.compile_expr(entity, argument, params)
         return f"({function}({field}) COLLATE TEAQL_DECIMAL)"
 

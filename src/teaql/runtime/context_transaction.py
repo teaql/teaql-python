@@ -37,12 +37,20 @@ class _ContextTransaction:
 
     async def complete_graphs(self, committed):
         failures = []
-        for graph in self.graphs if committed else reversed(self.graphs):
+        def graphs_in_order():
+            if committed:
+                return self.graphs
+            return reversed(self.graphs)
+
+        for graph in graphs_in_order():
             try:
-                if committed:
-                    await graph.committed()
-                else:
+                async def finish_graph():
+                    if committed:
+                        await graph.committed()
+                        return
                     await graph.rolled_back()
+
+                await finish_graph()
             except GraphCommittedError as error:
                 failures.extend(error.failures)
             except BaseException as error:

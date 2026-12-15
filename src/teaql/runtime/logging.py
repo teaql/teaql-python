@@ -42,8 +42,17 @@ def _failure(code: str, log_name: str = 'teaql') -> None:
 
 
 def _name(explicit: str | None, models: Sequence[str], environment: Mapping[str, str]) -> str:
-    value = explicit if explicit is not None else environment.get('TEAQL_DOMAIN') or (
-        models[0] if len(models) == 1 else 'teaql')
+    def resolve_value():
+        if explicit is not None:
+            return explicit
+        domain = environment.get('TEAQL_DOMAIN')
+        if domain:
+            return domain
+        if len(models) == 1:
+            return models[0]
+        return 'teaql'
+
+    value = resolve_value()
     if (not isinstance(value, str) or not value or value in ('.', '..') or value[-1] in ' .'
             or any(ord(c) < 32 or ord(c) == 127 or c in '<>:"/\\|?*' for c in value)
             or re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])', value.split('.')[0])):
@@ -71,8 +80,12 @@ _human_header = re.compile(r'^\d{4}-\d\d-\d\dT\S+(?:Z|\+00:00) \[TeaQL\]\[.*\]\[
 def _human_controls(value: str) -> str:
     # Escape controls even when JSON permits them literally (C1 and Unicode
     # line separators). A payload can never create a header or terminal escape.
-    return ''.join('\\u%04x' % ord(c) if ord(c) < 32 or 127 <= ord(c) <= 159
-                   or c in '\u2028\u2029' else c for c in value)
+    def escape_character(c):
+        if ord(c) < 32 or 127 <= ord(c) <= 159 or c in '\u2028\u2029':
+            return '\\u%04x' % ord(c)
+        return c
+
+    return ''.join(escape_character(c) for c in value)
 
 
 def _human_scalar(value: str) -> str:
@@ -89,10 +102,10 @@ def _human_record(record) -> str:
         if key == 'sql' and isinstance(value, str):
             lines.append('  sql:')
             lines.extend('    ' + scalar(line) for line in value.split('\n'))
-        else:
-            # JSON detail values retain numbers, booleans, null and typed audit
-            # identities, rather than calling an arbitrary object's str().
-            lines.append('  ' + scalar(key) + '=' + _human_controls(json.dumps(value, ensure_ascii=False, separators=(',', ':'))))
+            continue
+        # JSON detail values retain numbers, booleans, null and typed audit
+        # identities, rather than calling an arbitrary object's str().
+        lines.append('  ' + scalar(key) + '=' + _human_controls(json.dumps(value, ensure_ascii=False, separators=(',', ':'))))
     return '\n'.join(lines) + '\n'
 
 
@@ -106,10 +119,16 @@ class RuntimeLogger:
     def __init__(self, log_name: str | None = None, *, model_names: Sequence[str] = (),
                  environment: Mapping[str, str] | None = None, working_directory=None,
                  log_format: str | None = None):
-        environment = os.environ if environment is None else environment
+        if environment is None:
+            environment = os.environ
         try:
             self.log_name = _name(log_name, model_names, environment)
-            self.log_format = log_format if log_format is not None else environment.get('TEAQL_LOG_FORMAT', 'json')
+            def resolve_log_format():
+                if log_format is not None:
+                    return log_format
+                return environment.get('TEAQL_LOG_FORMAT', 'json')
+
+            self.log_format = resolve_log_format()
             if self.log_format not in ('json', 'human'):
                 raise RuntimeLoggingError('invalid_log_format')
             self.max_size = _size(environment.get('TEAQL_LOG_MAX_SIZE', '50M'))
@@ -119,28 +138,48 @@ class RuntimeLogger:
             self.max_files = int(files)
             self.stream = None
             endpoint = environment.get('TEAQL_LOG_ENDPOINT') or './logs/' + self.log_name + '.log'
-            if endpoint in ('stdout', '-', 'stderr'):
-                self.stream = 'stderr' if endpoint == 'stderr' else 'stdout'
-                self.path = None
-                self._lock = threading.RLock()
-            else:
-                if endpoint.startswith('file:'):
-                    url = urlsplit(endpoint)
-                    if url.netloc not in ('', 'localhost') or url.query or url.fragment:
+            def configure_destination(endpoint):
+                if endpoint in ('stdout', '-', 'stderr'):
+                    def resolve_stream():
+                        if endpoint == 'stderr':
+                            return 'stderr'
+                        return 'stdout'
+
+                    self.stream = resolve_stream()
+                    self.path = None
+                    self._lock = threading.RLock()
+                    return
+                def resolve_file(endpoint):
+                    if endpoint.startswith('file:'):
+                        url = urlsplit(endpoint)
+                        if url.netloc not in ('', 'localhost') or url.query or url.fragment:
+                            raise RuntimeLoggingError('invalid_log_endpoint')
+                        endpoint = unquote(url.path)
+                        return endpoint
+                    if '://' in endpoint:
                         raise RuntimeLoggingError('invalid_log_endpoint')
-                    endpoint = unquote(url.path)
-                elif '://' in endpoint:
-                    raise RuntimeLoggingError('invalid_log_endpoint')
+                    return endpoint
+
+                endpoint = resolve_file(endpoint)
                 if not endpoint:
                     raise RuntimeLoggingError('invalid_log_endpoint')
-                base = Path.cwd() if working_directory is None else Path(working_directory)
+                def resolve_base():
+                    if working_directory is None:
+                        return Path.cwd()
+                    return Path(working_directory)
+
+                base = resolve_base()
                 self.path = (base / endpoint).resolve()
                 self._lock_path = self.path.with_name(self.path.name + '.lock')
                 with _locks_guard:
                     self._lock = _locks.setdefault(str(self.path), threading.RLock())
+
+            configure_destination(endpoint)
             self._emit(self._record('INFO', 'runtime.start', 'TeaQL runtime started'))
         except Exception as error:
-            code = str(error) if isinstance(error, RuntimeLoggingError) else 'log_destination_unavailable'
+            code = 'log_destination_unavailable'
+            if isinstance(error, RuntimeLoggingError):
+                code = str(error)
             _failure(code, getattr(self, 'log_name', 'teaql'))
             raise RuntimeLoggingError(code) from None
 
@@ -189,7 +228,9 @@ class RuntimeLogger:
     def _archives(self):
         prefix = self.path.name + '.'
         for file in self.path.parent.iterdir():
-            suffix = file.name.removeprefix(prefix) if file.name.startswith(prefix) else ''
+            suffix = ''
+            if file.name.startswith(prefix):
+                suffix = file.name.removeprefix(prefix)
             if re.fullmatch(r'[1-9][0-9]*', suffix):
                 # Numeric archive names are owned regular files. A directory
                 # or symlink at that name is an I/O failure, never movable data.
@@ -201,22 +242,32 @@ class RuntimeLogger:
         for number, file in sorted(self._archives(), reverse=True):
             if number >= self.max_files:
                 file.unlink()
-            else:
-                file.replace(self.path.with_name(self.path.name + '.' + str(number + 1)))
+                continue
+            file.replace(self.path.with_name(self.path.name + '.' + str(number + 1)))
         if self.max_files:
             self.path.replace(self.path.with_name(self.path.name + '.1'))
-        else:
-            self.path.unlink()
+            return
+        self.path.unlink()
 
     def _emit(self, record):
         encoded = json.dumps(record, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
         # Normalize through the same JSON event in both modes. Neither renderer
         # gets execution bindings or unprojected audit/error values.
-        text = encoded + '\n' if self.log_format == 'json' else _human_record(json.loads(encoded))
+        def resolve_text():
+            if self.log_format == 'json':
+                return encoded + '\n'
+            return _human_record(json.loads(encoded))
+
+        text = resolve_text()
         data = text.encode('utf-8')
         if self.stream:
             with self._lock:
-                target = sys.stderr if self.stream == 'stderr' else sys.stdout
+                def resolve_target():
+                    if self.stream == 'stderr':
+                        return sys.stderr
+                    return sys.stdout
+
+                target = resolve_target()
                 target.write(data.decode('utf-8'))
                 target.flush()
             return
@@ -294,7 +345,9 @@ def telemetry_for_context(context):
     if context is None:
         return None
     local = getattr(context, 'operation_telemetry', None)
-    return local() if callable(local) else context.runtime_telemetry()
+    if callable(local):
+        return local()
+    return context.runtime_telemetry()
 
 
 class RuntimeLogTelemetry:
@@ -336,11 +389,18 @@ class _LoggedScope:
                 from .i18n import CheckException
                 from .mutation_policy import MutationPolicyError
                 from teaql.core.request_intent import RequestIntentError
-                category = ('validation' if isinstance(error, (CheckException, RequestIntentError))
-                            else 'authorization' if isinstance(error, MutationPolicyError)
-                            else runtime_error_category(error))
+                def resolve_category():
+                    if isinstance(error, (CheckException, RequestIntentError)):
+                        return 'validation'
+                    if isinstance(error, MutationPolicyError):
+                        return 'authorization'
+                    return runtime_error_category(error)
+
+                category = (resolve_category())
                 fields['error_code'] = category
-                level = 'WARN' if category in ('validation', 'authorization', 'conflict') else 'ERROR'
+                level = 'ERROR'
+                if category in ('validation', 'authorization', 'conflict'):
+                    level = 'WARN'
             correlation = getattr(self._delegate, 'correlation', None)
             trace_id = getattr(correlation, 'trace_id', None)
             if trace_id:
@@ -364,5 +424,5 @@ class _LoggedScope:
             callback = getattr(self._delegate, 'cancelled', None)
             if callback:
                 callback(attributes)
-            else:
-                self._delegate.failure(asyncio.CancelledError())
+                return
+            self._delegate.failure(asyncio.CancelledError())

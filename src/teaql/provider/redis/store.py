@@ -28,17 +28,22 @@ class RedisDataStore(DataStore):
         try:
             # Need to convert Value to a dict/list equivalent
             # Assuming value has a `to_json_value` or we just serialize _data if it's Json
-            if getattr(value, 'to_json_value', None):
-                json_value = value.to_json_value()
-            else:
-                json_value = value._data
+            def encode_value():
+                if getattr(value, 'to_json_value', None):
+                    return value.to_json_value()
+                return value._data
+
+            json_value = encode_value()
                 
             json_str = json.dumps(json_value)
             
-            if timeout_seconds is not None:
-                await self.client.setex(key, timeout_seconds, json_str)
-            else:
+            async def store_value():
+                if timeout_seconds is not None:
+                    await self.client.setex(key, timeout_seconds, json_str)
+                    return
                 await self.client.set(key, json_str)
+
+            await store_value()
         except Exception:
             pass
 

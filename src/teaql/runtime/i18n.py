@@ -20,7 +20,9 @@ class JsonFieldNamingProfile(str, Enum):
     def render(self, canonical_name: str) -> str:
         if self is self.SNAKE_CASE: return canonical_name
         camel = _lower_camel(canonical_name)
-        return camel if self is self.CAMEL_CASE or not camel else camel[:1].upper() + camel[1:]
+        if self is self.CAMEL_CASE or not camel:
+            return camel
+        return camel[:1].upper() + camel[1:]
 
 @dataclass(frozen=True, eq=False)
 class ObjectLocation:
@@ -51,15 +53,29 @@ class ObjectLocation:
     def instance_path_for(self, profile: JsonFieldNamingProfile) -> str:
         parts = []
         for kind, value in self.segments:
-            text = str(value) if kind == "index" else profile.render(str(value))
+            def resolve_text():
+                if kind == 'index':
+                    return str(value)
+                return profile.render(str(value))
+
+            text = resolve_text()
             parts.append(text.replace("~", "~0").replace("/", "~1"))
-        return "" if not parts else "/" + "/".join(parts)
+        if not parts:
+            return ''
+        return '/' + '/'.join(parts)
 
     def _render(self, transform) -> str:
         result = ""
         for kind, value in self.segments:
-            if kind == "index": result += f"[{value}]"
-            else: result += ("." if result else "") + transform(str(value))
+            if kind == "index":
+                result += f"[{value}]"
+                continue
+            def separator():
+                if result:
+                    return '.'
+                return ''
+
+            result += (separator()) + transform(str(value))
         return result
 
     def __str__(self) -> str:
@@ -132,9 +148,14 @@ class CheckResult:
     def to_wire(self, profile:JsonFieldNamingProfile=JsonFieldNamingProfile.CAMEL_CASE)->dict[str,Any]:
         from .checker_privacy import project
         safe = project(self)
+        def json_step(kind, value):
+            if kind == 'property':
+                return {'kind': kind, 'name': value}
+            return {'kind': kind, 'index': value}
+
         return {key:value for key,value in {
             "ruleId":self.rule_id,"entityType":self.entity_type,
-            "location":[{"kind":kind, "name":value} if kind=="property" else {"kind":kind,"index":value} for kind,value in self.location.segments],
+            "location":[json_step(kind, value) for kind,value in self.location.segments],
             "instancePath":self.location.instance_path_for(profile),"sourceInstancePath":self.source_instance_path,
             "inputValue":safe.input_value,"systemValue":safe.system_value,"message":safe.message,
         }.items() if value is not None}
@@ -180,7 +201,9 @@ class I18nCatalog:
         return cls._builtin
     def _find(self,code,key): return self._locales.get(code,{}).get("messages",{}).get(key)
     def application_message(self,locale,key):
-        return None if self is I18nCatalog.builtin() else self._find(locale.value,key)
+        if self is I18nCatalog.builtin():
+            return None
+        return self._find(locale.value, key)
     def message(self,locale,key):
         return self._find(locale.value,key) or (self._fallback and self._fallback._find(locale.value,key)) or self._find("en",key) or (self._fallback and self._fallback._find("en",key)) or key
     def translate_check_result(self,result,locale):

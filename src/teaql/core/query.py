@@ -222,9 +222,11 @@ class SelectQuery:
     def _apply_list_limit(self, ceiling: int) -> None:
         if self.slice is None:
             self.slice = Slice(offset=0, limit=ceiling)
-        elif self.slice.limit is None:
+            return
+        if self.slice.limit is None:
             self.slice.limit = ceiling
-        elif self.slice.limit > ceiling:
+            return
+        if self.slice.limit > ceiling:
             raise ValueError(
                 f"QUERY_HARD_LIMIT_EXCEEDED: requested limit {self.slice.limit} "
                 f"exceeds hard limit {ceiling}"
@@ -289,10 +291,13 @@ class SelectQuery:
         return self
     
     def and_filter(self, expr: Expr) -> 'SelectQuery':
-        if self.filter_expr:
-            self.filter_expr = Expr.new_and(self.filter_expr, expr)
-        else:
+        def combine_filter():
+            if self.filter_expr:
+                self.filter_expr = Expr.new_and(self.filter_expr, expr)
+                return
             self.filter_expr = expr
+
+        combine_filter()
         return self
 
     def with_deleted_rows(self) -> 'SelectQuery':
@@ -349,10 +354,13 @@ class SelectQuery:
         return self
 
     def or_filter(self, expr: Expr) -> 'SelectQuery':
-        if self.filter_expr:
-            self.filter_expr = Expr.new_or(self.filter_expr, expr)
-        else:
+        def combine_filter():
+            if self.filter_expr:
+                self.filter_expr = Expr.new_or(self.filter_expr, expr)
+                return
             self.filter_expr = expr
+
+        combine_filter()
         return self
 
     def having(self, expr: Expr) -> 'SelectQuery':
@@ -360,27 +368,43 @@ class SelectQuery:
         return self
 
     def and_having(self, expr: Expr) -> 'SelectQuery':
-        if self.having_expr:
-            self.having_expr = Expr.new_and(self.having_expr, expr)
-        else:
+        def combine_having():
+            if self.having_expr:
+                self.having_expr = Expr.new_and(self.having_expr, expr)
+                return
             self.having_expr = expr
+
+        combine_having()
         return self
 
     def or_having(self, expr: Expr) -> 'SelectQuery':
-        if self.having_expr:
-            self.having_expr = Expr.new_or(self.having_expr, expr)
-        else:
+        def combine_having():
+            if self.having_expr:
+                self.having_expr = Expr.new_or(self.having_expr, expr)
+                return
             self.having_expr = expr
+
+        combine_having()
         return self
 
     def order_by(self, order: OrderBy | str, direction: str | None = None) -> 'SelectQuery':
-        if isinstance(order, str):
-            normalized = (direction or "asc").lower()
-            if normalized not in ("asc", "desc"):
-                raise ValueError(f"unsupported order direction: {direction}")
-            order = OrderBy.asc(order) if normalized == "asc" else OrderBy.desc(order)
-        elif direction is not None:
-            raise TypeError("direction is only valid when order is a field name")
+        def resolve_order(order):
+            if isinstance(order, str):
+                normalized = (direction or "asc").lower()
+                if normalized not in ("asc", "desc"):
+                    raise ValueError(f"unsupported order direction: {direction}")
+                def resolve_order():
+                    if normalized == 'asc':
+                        return OrderBy.asc(order)
+                    return OrderBy.desc(order)
+
+                order = resolve_order()
+                return order
+            if direction is not None:
+                raise TypeError("direction is only valid when order is a field name")
+            return order
+
+        order = resolve_order(order)
         self.order_by_items.append(order)
         return self
 
@@ -423,19 +447,25 @@ class SelectQuery:
     def limit(self, l: int) -> 'SelectQuery':
         if not isinstance(l, int) or isinstance(l, bool) or l < 1:
             raise ValueError("QUERY_INVALID_LIMIT: limit must be a positive integer")
-        if not self.slice:
-            self.slice = Slice(0, l)
-        else:
+        def apply_limit():
+            if not self.slice:
+                self.slice = Slice(0, l)
+                return
             self.slice.limit = l
+
+        apply_limit()
         return self
 
     def offset(self, o: int) -> 'SelectQuery':
         if not isinstance(o, int) or isinstance(o, bool) or o < 0:
             raise ValueError("QUERY_INVALID_OFFSET: offset must be a non-negative integer")
-        if not self.slice:
-            self.slice = Slice(o, None)
-        else:
+        def apply_offset():
+            if not self.slice:
+                self.slice = Slice(o, None)
+                return
             self.slice.offset = o
+
+        apply_offset()
         return self
 
     def page(self, page_no: int, page_size: int) -> 'SelectQuery':

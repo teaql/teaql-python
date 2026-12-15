@@ -17,12 +17,16 @@ class MysqlTransport(SqlTransactionTransport):
         auth, host_path = url.split("@", 1)
         user, password = auth.split(":", 1)
         host_port, db = host_path.split("/", 1)
-        if ":" in host_port:
-            host, port = host_port.split(":", 1)
-            port = int(port)
-        else:
+        def parse_address():
+            if ":" in host_port:
+                host, port = host_port.split(":", 1)
+                port = int(port)
+                return host, port
             host = host_port
             port = 3306
+            return host, port
+
+        host, port = parse_address()
         return user, password, host, port, db
 
     def _bind_values(self, params: List[Value]) -> tuple:
@@ -30,15 +34,17 @@ class MysqlTransport(SqlTransactionTransport):
         for v in params:
             if v._data is None:
                 res.append(None)
-            elif getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Json or isinstance(v._data, (dict, list)):
                 res.append(json.dumps(v._data))
-            elif getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
+                continue
+            if getattr(v, '_type_hint', None) == DataType.Timestamp or isinstance(v._data, Timestamp):
                 if hasattr(v._data, "millis"):
                     res.append(datetime.fromtimestamp(v._data.millis / 1000.0, tz=timezone.utc).replace(tzinfo=None))
-                else:
-                    res.append(v._data)
-            else:
+                    continue
                 res.append(v._data)
+                continue
+            res.append(v._data)
         return tuple(res)
         
     def _decode_value(self, val: Any) -> Any:

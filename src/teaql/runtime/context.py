@@ -104,9 +104,14 @@ class UserContext:
     def __init__(self, *, runtime_logger=None, log_name=None, model_names=(), object_reference_codec=None):
         self._object_reference_codec = object_reference_codec
         from .logging import RuntimeLogger, default_runtime_logger
-        self._runtime_logger = runtime_logger if runtime_logger is not None else (
-            RuntimeLogger(log_name, model_names=model_names)
-            if log_name is not None or model_names else default_runtime_logger())
+        def resolve_runtime_logger():
+            if runtime_logger is not None:
+                return runtime_logger
+            if log_name is not None or model_names:
+                return RuntimeLogger(log_name, model_names=model_names)
+            return default_runtime_logger()
+
+        self._runtime_logger = resolve_runtime_logger()
         self._resources: Dict[str, Any] = {}
         self._resources["sql_log_options"] = SqlLogOptions.all()
         self._resources["diagnostic_sql_log_sink"] = RuntimeDiagnosticSqlLogSink(self._runtime_logger)
@@ -393,7 +398,9 @@ class UserContext:
         # Existing manual graph callbacks keep their transaction-first contract.
         # Generated graphs explicitly prepare every input before stable-ID
         # reservation and transaction admission, under the same owner/clock.
-        transaction = provider if scope is not None else None
+        transaction = None
+        if scope is not None:
+            transaction = provider
         if scope is None and prepare is None:
             transaction = await self._call_transaction_method(begin, self)
         guard = {'active': True}
@@ -401,41 +408,51 @@ class UserContext:
         session = None
         delivery_failures = []
         try:
-            session = session_type(self, provider if prepare is not None else transaction, intent)
-            if scope is not None:
-                scope.graphs.append(session)
-            if prepare is not None:
-                session._preparing = True
-                await prepare(session)
-                session._preparing = False
-                if scope is None and not session._empty_generated_plan:
-                    transaction = await self._call_transaction_method(begin, self)
-                    session.transaction = transaction
-                    session.context._resources["dataService"] = transaction
-            result = await work(session)
-            session.context._mutation_policy.ensure_graph_complete()
-            if scope is not None:
-                session.stage_saved_state()
-            if scope is None and transaction is not None:
-                try:
-                    await self._finish_graph_transaction(transaction, "commit", session.context)
-                except GraphCommittedError as error:
-                    delivery_failures.extend(error.failures)
-        except BaseException as failure:
-            from .i18n import CheckException
-            if session is not None and isinstance(failure, CheckException):
-                failure.refresh_presentation(session.context.render_checker_graph_results(
-                    failure.violations, session._checker_messages,
-                    (session._checker_messages.model, session._checker_origin)))
             try:
+                def transaction_provider():
+                    if prepare is not None:
+                        return provider
+                    return transaction
+
+                session = session_type(self, transaction_provider(), intent)
+                if scope is not None:
+                    scope.graphs.append(session)
+                if prepare is not None:
+                    session._preparing = True
+                    await prepare(session)
+                    session._preparing = False
+                    if scope is None and not session._empty_generated_plan:
+                        transaction = await self._call_transaction_method(begin, self)
+                        session.transaction = transaction
+                        session.context._resources["dataService"] = transaction
+                result = await work(session)
+                session.context._mutation_policy.ensure_graph_complete()
+                if scope is not None:
+                    session.stage_saved_state()
                 if scope is None and transaction is not None:
-                    await self._finish_graph_transaction(transaction, "rollback", session.context if session else self)
-            except BaseException:
-                pass  # Preserve the original operation/commit failure.
-            if scope is None and session is not None:
-                await session.rolled_back()
-            raise
-        else:
+                    try:
+                        await self._finish_graph_transaction(transaction, "commit", session.context)
+                    except GraphCommittedError as error:
+                        delivery_failures.extend(error.failures)
+            except BaseException as failure:
+                from .i18n import CheckException
+                if session is not None and isinstance(failure, CheckException):
+                    failure.refresh_presentation(session.context.render_checker_graph_results(
+                        failure.violations, session._checker_messages,
+                        (session._checker_messages.model, session._checker_origin)))
+                try:
+                    if scope is None and transaction is not None:
+                        def transaction_context():
+                            if session:
+                                return session.context
+                            return self
+
+                        await self._finish_graph_transaction(transaction, "rollback", transaction_context())
+                except BaseException:
+                    pass  # Preserve the original operation/commit failure.
+                if scope is None and session is not None:
+                    await session.rolled_back()
+                raise
             if scope is None:
                 try:
                     await session.committed()
@@ -580,23 +597,38 @@ class UserContext:
         if resource_type == "dataService" and self._context_transaction is not None:
             raise RuntimeError("cannot replace the data service of a transaction context")
         inferred_schema = None
-        if resource_type == "request_policy":
-            resource = validate_request_policy(resource)
-        elif resource_type == "checker_registry":
-            resource = validate_checker_registry(resource)
-        elif resource_type == "schema_provider":
-            resource = validate_schema_capability(resource)
-        elif (resource_type == "dataService" and not self._explicit_schema_provider
-              and isinstance(resource, SchemaCapability)):
-            inferred_schema = validate_schema_capability(resource)
+        def validate_resource(resource, inferred_schema):
+            if resource_type == "request_policy":
+                resource = validate_request_policy(resource)
+                return resource, inferred_schema
+            if resource_type == "checker_registry":
+                resource = validate_checker_registry(resource)
+                return resource, inferred_schema
+            if resource_type == "schema_provider":
+                resource = validate_schema_capability(resource)
+                return resource, inferred_schema
+            if (resource_type == "dataService" and not self._explicit_schema_provider
+                          and isinstance(resource, SchemaCapability)):
+                inferred_schema = validate_schema_capability(resource)
+                return resource, inferred_schema
+            return resource, inferred_schema
+
+        resource, inferred_schema = validate_resource(resource, inferred_schema)
         self._resources[resource_type] = resource
-        if resource_type == "schema_provider":
-            self._explicit_schema_provider = True
-        elif resource_type == "dataService" and not self._explicit_schema_provider:
-            if inferred_schema is None:
-                self._resources.pop("schema_provider", None)
-            else:
-                self._resources["schema_provider"] = inferred_schema
+        def register_schema():
+            if resource_type == "schema_provider":
+                self._explicit_schema_provider = True
+                return
+            if resource_type == "dataService" and not self._explicit_schema_provider:
+                def apply_inferred_schema():
+                    if inferred_schema is None:
+                        self._resources.pop("schema_provider", None)
+                        return
+                    self._resources["schema_provider"] = inferred_schema
+
+                apply_inferred_schema()
+
+        register_schema()
         return self
 
     def get_resource(self, resource_type: str) -> Optional[Any]:
@@ -622,7 +654,12 @@ class UserContext:
         if policy is None:
             return prepared_root
 
-        apply_policy = policy if callable(policy) else policy.apply
+        def resolve_apply_policy():
+            if callable(policy):
+                return policy
+            return policy.apply
+
+        apply_policy = resolve_apply_policy()
 
         prepared_nodes: Dict[int, Any] = {}
 
@@ -633,7 +670,12 @@ class UserContext:
             if existing is not None:
                 return existing
             replacement = apply_policy(node)
-            prepared = node if replacement is None else replacement
+            def resolve_prepared():
+                if replacement is None:
+                    return node
+                return replacement
+
+            prepared = resolve_prepared()
             prepared_nodes[id(node)] = prepared
             prepared_nodes[id(prepared)] = prepared
 
@@ -675,8 +717,8 @@ class UserContext:
     def set_user_identifier_option(self, identifier: Optional[str]):
         if identifier is not None:
             self._user_identifier = identifier
-        else:
-            self._user_identifier = ""
+            return
+        self._user_identifier = ""
 
     def with_user_identifier_option(self, identifier: Optional[str]) -> 'UserContext':
         self.set_user_identifier_option(identifier)
@@ -756,7 +798,9 @@ class UserContext:
 
     def initialize_audit(self, raw_sink: Any, app_sink: Any = None) -> 'UserContext':
         """Compatibility entry point for generated applications."""
-        checked_app_sink = None if app_sink is None else validate_safe_audit_sink(app_sink)
+        checked_app_sink = None
+        if not (app_sink is None):
+            checked_app_sink = validate_safe_audit_sink(app_sink)
         self._set_standard_audit_sink(raw_sink)
         self._app_audit_sink = checked_app_sink
         return self
@@ -826,8 +870,8 @@ class UserContext:
             await provider._ensure_schema(self, SCHEMA_CAPABILITY)
             for bootstrap in self.get_resource("_teaql_generated_bootstraps") or ():
                 await bootstrap(self)
-        else:
-            raise Exception("missing schema provider")
+            return
+        raise Exception("missing schema provider")
 
     def with_language(self, language: Any) -> 'UserContext':
         self.set_locale_code(language)
@@ -1020,7 +1064,9 @@ class UserContext:
         pending = pending_reference_values(self, descriptor, record)
         registry = self.get_resource("checker_registry")
         results = []
-        checker = registry.checker(entity) if registry else None
+        checker = None
+        if registry:
+            checker = registry.checker(entity)
         if checker is not None:
             if not isinstance(checker, Checker):
                 raise TypeError("checker registry returned an object without check_and_fix")
@@ -1132,7 +1178,12 @@ class UserContext:
                 continue  # A concrete parent object will supply its reserved ID.
             present = prop.name in values
             value = values.get(prop.name)
-            is_null = value.is_null() if hasattr(value, "is_null") else value is None
+            def resolve_is_null():
+                if hasattr(value, 'is_null'):
+                    return value.is_null()
+                return value is None
+
+            is_null = resolve_is_null()
             if (inserting and not present) or (present and is_null):
                 results.append(CheckResult("required", ObjectLocation().property(prop.name),
                                            entity_type=mutation.entity))
@@ -1215,8 +1266,15 @@ class UserContext:
 
     async def send_audit_event(self, event: Any):
         descriptor = self.entity(event.entity)
-        mask_fields = getattr(descriptor, "audit_mask_fields_val", []) if descriptor else []
-        max_len = getattr(descriptor, "audit_value_max_len_val", None) if descriptor else None
+        def resolve_mask_fields():
+            if descriptor:
+                return getattr(descriptor, 'audit_mask_fields_val', [])
+            return []
+
+        mask_fields = resolve_mask_fields()
+        max_len = None
+        if descriptor:
+            max_len = getattr(descriptor, 'audit_value_max_len_val', None)
         safe_event = event.safe(mask_fields, max_len)
         if self._graph_session is not None:
             self._graph_session.queue_audit(event, safe_event)
@@ -1230,9 +1288,19 @@ class UserContext:
         from .audit import deliver
         from .telemetry import RuntimeOperation, start_runtime_operation
         descriptor = self.entity(event.entity)
+        def mask_fields():
+            if descriptor:
+                return getattr(descriptor, 'audit_mask_fields_val', [])
+            return []
+
+        def max_audit_length():
+            if descriptor:
+                return getattr(descriptor, 'audit_value_max_len_val', None)
+            return None
+
         logging_event = event._runtime_log_safe(
-            getattr(descriptor, "audit_mask_fields_val", []) if descriptor else [],
-            getattr(descriptor, "audit_value_max_len_val", None) if descriptor else None)
+            mask_fields(),
+            max_audit_length())
         scope = start_runtime_operation(self.operation_telemetry(), RuntimeOperation(
             "audit", f"{event.entity}.audit", {
                 "teaql.entity.type": event.entity,
@@ -1415,10 +1483,18 @@ class UserContext:
         """Internal statement plumbing: source bindings never reach sinks/buffers."""
         op = SqlLogOperation.Select
         op_str = str(getattr(metadata, 'operation', '')).lower()
-        if 'insert' in op_str: op = SqlLogOperation.Insert
-        elif 'update' in op_str: op = SqlLogOperation.Update
-        elif 'delete' in op_str: op = SqlLogOperation.Delete
-        elif 'recover' in op_str: op = SqlLogOperation.Recover
+        def sql_operation(op):
+            if 'insert' in op_str:
+                return SqlLogOperation.Insert
+            if 'update' in op_str:
+                return SqlLogOperation.Update
+            if 'delete' in op_str:
+                return SqlLogOperation.Delete
+            if 'recover' in op_str:
+                return SqlLogOperation.Recover
+            return op
+
+        op = sql_operation(op)
         logging_enabled = self.sql_log_options().enabled_for(op)
         writer = getattr(self._runtime_telemetry, 'record_diagnostic', None)
         correlation = getattr(metadata, '_sql_correlation', None)
@@ -1452,10 +1528,14 @@ class UserContext:
             affected_rows=getattr(metadata, 'affected_rows', None),
             result_summary=""
         )
-        if entry.result_count is not None:
-            entry.result_summary = f"{entry.result_count} rows returned"
-        elif entry.affected_rows is not None:
-            entry.result_summary = f"{entry.affected_rows} rows affected"
+        def set_summary():
+            if entry.result_count is not None:
+                entry.result_summary = f"{entry.result_count} rows returned"
+                return
+            if entry.affected_rows is not None:
+                entry.result_summary = f"{entry.affected_rows} rows affected"
+
+        set_summary()
 
         from .log_privacy import sql_log_projection
         if writer and correlation:
@@ -1466,9 +1546,19 @@ class UserContext:
                 def nodes(source):
                     return json.dumps([{'kind': getattr(node, 'kind', ''), 'name': getattr(node, 'name', ''),
                         'detail': getattr(node, 'comment', '')} for node in source])
+                def disclosure_mode():
+                    if not getattr(safe, 'omission_reason', None):
+                        return 'masked'
+                    return 'omitted'
+
+                def operation_name():
+                    if op == SqlLogOperation.Select:
+                        return 'select'
+                    return op.name.lower()
+
                 attributes = {
-                    'teaql.sql.debug': safe.debug_sql, 'teaql.sql.log_mode': 'masked' if not getattr(safe, 'omission_reason', None) else 'omitted',
-                    'teaql.sql.operation': 'select' if op == SqlLogOperation.Select else op.name.lower(),
+                    'teaql.sql.debug': safe.debug_sql, 'teaql.sql.log_mode': disclosure_mode(),
+                    'teaql.sql.operation': operation_name(),
                     'teaql.sql.outcome': safe.execution_outcome or 'unknown', 'teaql.sql.elapsed_us': int(safe.elapsed.total_seconds() * 1000000),
                     'teaql.intent.comment': safe.comment or safe.audit_reason or '', 'teaql.intent.purpose': safe.purpose or '',
                     'teaql.trace_chain': nodes(safe.trace_chain), 'teaql.trace_path': nodes(safe.trace_path), 'teaql.mutation_lineage': nodes(safe.mutation_lineage)
@@ -1526,10 +1616,14 @@ class UserContext:
             result_summary=""
         )
         
-        if result_count is not None:
-            entry.result_summary = f"{result_count} rows returned"
-        elif affected_rows is not None:
-            entry.result_summary = f"{affected_rows} rows affected"
+        def set_summary():
+            if result_count is not None:
+                entry.result_summary = f"{result_count} rows returned"
+                return
+            if affected_rows is not None:
+                entry.result_summary = f"{affected_rows} rows affected"
+
+        set_summary()
 
         from .log_privacy import sql_log_projection
         entry = sql_log_projection(entry)
@@ -1582,11 +1676,9 @@ class UserContext:
     # ==========================================
     def put_to_local_cache(self, key: str, value: Any, time_to_live_in_seconds: Optional[int] = None):
         def put():
-            expires_at = (
-                time.monotonic() + time_to_live_in_seconds
-                if time_to_live_in_seconds is not None and time_to_live_in_seconds > 0
-                else None
-            )
+            expires_at = None
+            if time_to_live_in_seconds is not None and time_to_live_in_seconds > 0:
+                expires_at = time.monotonic() + time_to_live_in_seconds
             with _local_cache_lock:
                 _local_cache[key] = (value, expires_at)
 
@@ -1606,9 +1698,14 @@ class UserContext:
                     return None
                 return value
 
+        def cache_result(value):
+            if value is None:
+                return 'miss'
+            return 'hit'
+
         return self._observe_cache(
             "local.get", "get", get,
-            lambda value: {"teaql.cache.result": "miss" if value is None else "hit"},
+            lambda value: {"teaql.cache.result": cache_result(value)},
         )
 
     def remove_from_local_cache(self, key: str):
@@ -1639,9 +1736,14 @@ class UserContext:
                 return provider.get_from_remote_cache(key, clazz)
             return None
 
+        def cache_result(value):
+            if value is None:
+                return 'miss'
+            return 'hit'
+
         return self._observe_cache(
             "remote.get", "get", get,
-            lambda value: {"teaql.cache.result": "miss" if value is None else "hit"},
+            lambda value: {"teaql.cache.result": cache_result(value)},
         )
 
     def remove_from_remote_cache(self, key: str):
@@ -1676,17 +1778,26 @@ class UserContext:
                 now = time.monotonic()
                 current = _local_locks.get(key)
                 if current is None or (current[1] is not None and now >= current[1]):
-                    expires_at = now + expire_millis / 1000 if expire_millis > 0 else None
+                    expires_at = None
+                    if expire_millis > 0:
+                        expires_at = now + expire_millis / 1000
                     _local_locks[key] = (owner, expires_at)
                     return True
                 if current[0] == owner:
-                    expires_at = now + expire_millis / 1000 if expire_millis > 0 else None
+                    expires_at = None
+                    if expire_millis > 0:
+                        expires_at = now + expire_millis / 1000
                     _local_locks[key] = (owner, expires_at)
                     return True
                 remaining = deadline - now
                 if remaining <= 0:
                     return False
-                lease_remaining = current[1] - now if current[1] is not None else remaining
+                def resolve_lease_remaining():
+                    if current[1] is not None:
+                        return current[1] - now
+                    return remaining
+
+                lease_remaining = resolve_lease_remaining()
                 _local_lock_condition.wait(min(remaining, max(lease_remaining, 0.001)))
 
     def unlock_local(self, key: str):
@@ -1769,7 +1880,9 @@ class SqlLogOptions:
         return cls(True, True)
 
     def enabled_for(self, operation: SqlLogOperation) -> bool:
-        return self.select if operation.is_select() else self.mutation
+        if operation.is_select():
+            return self.select
+        return self.mutation
 
 @dataclass
 class SqlLogEntry:
@@ -1813,14 +1926,31 @@ class RuntimeDiagnosticSqlLogSink(DiagnosticSqlLogSink):
         from .log_privacy import sql_log_projection
         entry = sql_log_projection(entry)
         outcome = entry.execution_outcome or 'success'
-        level = 'ERROR' if outcome in ('failure', 'error') else 'WARN' if outcome == 'retrying' else 'INFO'
+        def resolve_level():
+            if outcome in ('failure', 'error'):
+                return 'ERROR'
+            if outcome == 'retrying':
+                return 'WARN'
+            return 'INFO'
+
+        level = resolve_level()
         identity = getattr(entry.telemetry_correlation, 'trace_id', None)
-        correlation_fields = {'trace_id': identity} if identity else {}
+        def resolve_correlation_fields():
+            if identity:
+                return {'trace_id': identity}
+            return {}
+
+        correlation_fields = resolve_correlation_fields()
+        def elapsed_ms():
+            if entry.elapsed:
+                return entry.elapsed.total_seconds() * 1000
+            return 0
+
         self._logger.write(level, 'sql.' + entry.operation.name.lower(), 'TeaQL SQL execution',
             category='SQL', outcome=outcome, sql=entry.debug_sql,
             log_mode=entry.log_mode, omission_reason=entry.omission_reason,
             comment=entry.comment, purpose=entry.purpose, audit_reason=entry.audit_reason,
-            duration_ms=entry.elapsed.total_seconds() * 1000 if entry.elapsed else 0,
+            duration_ms=elapsed_ms(),
             result_count=entry.result_count, affected_rows=entry.affected_rows,
             trace_chain=[str(node) for node in entry.trace_chain],
             trace_path=[str(node) for node in entry.trace_path], **correlation_fields)
@@ -1832,7 +1962,9 @@ class TextDiagnosticSqlLogSink(DiagnosticSqlLogSink):
     def write(self, entry: SqlLogEntry) -> None:
         from .log_privacy import sql_log_projection
         entry = sql_log_projection(entry)
-        elapsed_us = int(entry.elapsed.total_seconds() * 1_000_000) if entry.elapsed else 0
+        elapsed_us = 0
+        if entry.elapsed:
+            elapsed_us = int(entry.elapsed.total_seconds() * 1000000)
         self._writer(
             f"[TeaQL SQL][{entry.operation.name.lower()}][{elapsed_us}us] "
             f"{entry.result_summary} outcome={entry.execution_outcome or 'unknown'} comment={entry.comment!r} purpose={entry.purpose!r} "
@@ -1902,7 +2034,9 @@ class InMemoryDataStore(DataStore):
         return None
 
     async def put(self, key: str, value: Any, timeout_seconds: Optional[int]) -> None:
-        expires_at = datetime.now() + timedelta(seconds=timeout_seconds) if timeout_seconds else None
+        expires_at = None
+        if timeout_seconds:
+            expires_at = datetime.now() + timedelta(seconds=timeout_seconds)
         self.cache[key] = (value, expires_at)
 
     async def remove(self, key: str) -> None:

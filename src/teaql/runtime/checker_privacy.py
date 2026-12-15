@@ -55,9 +55,13 @@ def _raw(value, seen=None, depth=0):
     if value is None or type(value) in (str, int, bool):
         return value
     if type(value) is float:
-        return value if isfinite(value) else str(value)
+        if isfinite(value):
+            return value
+        return str(value)
     if type(value) is Decimal:
-        return value if value.is_finite() else str(value)
+        if value.is_finite():
+            return value
+        return str(value)
     if type(value) in (date, datetime, time):
         return value
     if isinstance(value, Timestamp):
@@ -66,13 +70,19 @@ def _raw(value, seen=None, depth=0):
         return _raw(value.value, seen, depth + 1)
     if depth >= 32:
         return REDACTED
-    seen = set() if seen is None else seen
+    if seen is None:
+        seen = set()
     if id(value) in seen:
         return REDACTED
     seen.add(id(value))
     try:
         if isinstance(value, Mapping):
-            return {k if isinstance(k, str) else "[key]": _raw(v, seen, depth + 1)
+            def public_key(k):
+                if isinstance(k, str):
+                    return k
+                return '[key]'
+
+            return {public_key(k): _raw(v, seen, depth + 1)
                     for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return [_raw(v, seen, depth + 1) for v in value]
@@ -127,7 +137,12 @@ def _relation(entity, name):
 
 def _field_policy(entity, name):
     prop = _property(entity, name)
-    names = {name} | ({prop.name, prop.column_name_val} if prop else set())
+    def property_names():
+        if prop:
+            return {prop.name, prop.column_name_val}
+        return set()
+
+    names = {name} | (property_names())
     credential = any(credential_name(n) for n in names) or getattr(prop, "log_policy_val", None) == "credential"
     masked = bool(names & set(getattr(entity, "audit_mask_fields_val", ()))) or getattr(prop, "log_policy_val", None) == "masked"
     return masked, credential
@@ -144,16 +159,19 @@ def _at(entity, segments, resolve):
         masked, credential = masked or m, credential or c
         if relation:
             # A real relation wins over a declaring type's same-named scalar.
-            current = resolve(relation.target_entity) if resolve else None
-        elif _property(current, name):
+            current = None
+            if resolve:
+                current = resolve(relation.target_entity)
+            continue
+        if _property(current, name):
             # A scalar JSON field is not another namespace of its owner.
             current = None
-        else:
-            if index == 0 and len(names) > 1:
-                # Declaring child types can carry an already-prefixed graph path.
-                m, c = _field_policy(current, names[-1])
-                masked, credential = masked or m, credential or c
-            current = None
+            continue
+        if index == 0 and len(names) > 1:
+            # Declaring child types can carry an already-prefixed graph path.
+            m, c = _field_policy(current, names[-1])
+            masked, credential = masked or m, credential or c
+        current = None
     return masked, credential, current
 
 
@@ -179,7 +197,9 @@ def _project_value(value, entity=None, resolve=None, *, allow=False, masked=Fals
         for key, child in value.items():
             m, c = _field_policy(entity, key)
             relation = _relation(entity, key)
-            target = resolve(relation.target_entity) if relation and resolve else None
+            target = None
+            if relation and resolve:
+                target = resolve(relation.target_entity)
             result[key] = _project_value(child, target, resolve, allow=allow, masked=m, credential=c)
         return result
     if isinstance(value, list):
@@ -189,18 +209,32 @@ def _project_value(value, entity=None, resolve=None, *, allow=False, masked=Fals
 
 def _changed_strings(raw, safe):
     if isinstance(raw, str):
-        return [raw] if raw and raw != safe else []
+        if raw and raw != safe:
+            return [raw]
+        return []
     if isinstance(raw, dict):
-        return [s for key, value in raw.items() for s in _changed_strings(value, safe.get(key) if isinstance(safe, dict) else None)]
+        def safe_property(key):
+            if isinstance(safe, dict):
+                return safe.get(key)
+            return None
+
+        return [s for key, value in raw.items() for s in _changed_strings(value, safe_property(key))]
     if isinstance(raw, list):
-        return [s for i, value in enumerate(raw) for s in _changed_strings(value, safe[i] if isinstance(safe, list) and i < len(safe) else None)]
+        def safe_item(i):
+            if isinstance(safe, list) and i < len(safe):
+                return safe[i]
+            return None
+
+        return [s for i, value in enumerate(raw) for s in _changed_strings(value, safe_item(i))]
     return []
 
 
 def capture(record, resolve, owner):
     """Return force-safe and debug-sensitive strings as invocation arguments."""
     value = _raw(record)
-    entity = resolve(owner) if resolve else None
+    entity = None
+    if resolve:
+        entity = resolve(owner)
     safe = _project_value(value, entity, resolve)
     debug = _project_value(value, entity, resolve, allow=True)
     return tuple(_changed_strings(value, safe)), tuple(_changed_strings(value, debug))
@@ -224,7 +258,9 @@ def _scrub(text, secrets):
 def _system(value, secrets, credential=False):
     # Numeric bounds and public rule vocabulary are not secret input echoes.
     if isinstance(value, str):
-        return REDACTED if credential else _scrub(value, secrets)
+        if credential:
+            return REDACTED
+        return _scrub(value, secrets)
     if isinstance(value, dict):
         return {k: _system(v, secrets, credential or credential_name(k)) for k, v in value.items()}
     if isinstance(value, list):
@@ -243,13 +279,16 @@ def _render(template, values, secrets, builtin):
     # Scrub only free-form literals, before typed substitutions. A password "1"
     # cannot redact a numeric bound 1000, canonical path or built-in vocabulary.
     pattern = re.compile(r"\{(location|system|input|input_len)\}")
+    def render_literal(literal):
+        if builtin:
+            return literal
+        return _scrub(literal, secrets)
+
     parts, start = [], 0
     for match in pattern.finditer(template):
-        literal = template[start:match.start()]
-        parts.extend([literal if builtin else _scrub(literal, secrets), str(values[match[1]])])
+        parts.extend([render_literal(template[start:match.start()]), str(values[match[1]])])
         start = match.end()
-    literal = template[start:]
-    parts.append(literal if builtin else _scrub(literal, secrets))
+    parts.append(render_literal(template[start:]))
     return "".join(parts)
 
 
@@ -264,18 +303,39 @@ def project(result, *, resolve=None, owner=None, scope=((), ()), catalog=None, l
     same_system = previous is not None and system_sig == previous.system_signature
     message_sig = _signature(result.message)
     same_message = previous is not None and message_sig == previous.message_signature
-    length = previous.input_length if same_input else len(raw_input) if isinstance(raw_input, (str, list, dict)) else 0
+    def resolve_length():
+        if same_input:
+            return previous.input_length
+        if isinstance(raw_input, (str, list, dict)):
+            return len(raw_input)
+        return 0
+
+    length = resolve_length()
     allow = not force_safe and plaintext_enabled()
     segments = result.location.segments
-    masked = previous.model_mask if previous else False
-    credential = previous.credential if previous else False
+    masked = False
+    if previous:
+        masked = previous.model_mask
+    credential = False
+    if previous:
+        credential = previous.credential
     targets = []
     for name in dict.fromkeys(n for n in (owner, result.entity_type) if n):
-        m, c, target = _at(resolve(name) if resolve else None, segments, resolve)
+        def resolve_field():
+            if resolve:
+                return resolve(name)
+            return None
+
+        m, c, target = _at(resolve_field(), segments, resolve)
         masked, credential = masked or m, credential or c
         targets.append(target)
     credential = credential or any(credential_name(str(v)) for k, v in segments if k == "property")
-    safe_input = _raw(previous.safe_input) if same_input else _raw(raw_input)
+    def resolve_safe_input():
+        if same_input:
+            return _raw(previous.safe_input)
+        return _raw(raw_input)
+
+    safe_input = resolve_safe_input()
     display_input = _raw(raw_input)
     for target in targets or [None]:
         safe_input = _project_value(safe_input, target, resolve, masked=masked, credential=credential)
@@ -283,31 +343,66 @@ def project(result, *, resolve=None, owner=None, scope=((), ()), catalog=None, l
     if not allow:
         display_input = _raw(safe_input)
     safe_secrets = tuple(scope[0]) + tuple(_changed_strings(raw_input, safe_input))
-    display_secrets = tuple(scope[1] if allow else scope[0]) + tuple(_changed_strings(raw_input, display_input))
-    safe_system = _system(_raw(previous.safe_system) if same_system else raw_system, safe_secrets, credential)
-    display_system = _system(raw_system, display_secrets, credential) if allow else _raw(safe_system)
+    def visible_scope():
+        if allow:
+            return scope[1]
+        return scope[0]
+
+    display_secrets = tuple(visible_scope()) + tuple(_changed_strings(raw_input, display_input))
+    def previous_system():
+        if same_system:
+            return _raw(previous.safe_system)
+        return raw_system
+
+    safe_system = _system(previous_system(), safe_secrets, credential)
+    def resolve_display_system():
+        if allow:
+            return _system(raw_system, display_secrets, credential)
+        return _raw(safe_system)
+
+    display_system = resolve_display_system()
     safe_secrets += tuple(_changed_strings(raw_system, safe_system))
     display_secrets += tuple(_changed_strings(raw_system, display_system))
     automatic = result.message is None or bool(same_message and previous.automatic_message)
-    if natural_config is not None and automatic:
-        from .checker_messages import render_natural
-        safe_message, binding = render_natural(natural_config, result, input_value=safe_input, system_value=safe_system,
-            length=length, secrets=safe_secrets, rule=_rule_key(result.rule_id), seen=warnings if warnings is not None else set(), forced=natural_origin)
-        output._natural_presentation = binding
-        display_message = safe_message
-    elif catalog is not None and automatic:
-        key = _rule_key(result.rule_id)
-        template = catalog.message(locale, key)
-        builtin = template == I18nCatalog.builtin().message(locale, key)
-        values = {"location": result.location.native_path, "system": safe_system, "input": safe_input, "input_len": length}
-        safe_message = _render(template, values, safe_secrets, builtin)
-        values.update(system=display_system, input=display_input)
-        display_message = _render(template, values, display_secrets, builtin)
-    else:
+    def render_messages():
+        if natural_config is not None and automatic:
+            from .checker_messages import render_natural
+            def warning_set():
+                if warnings is not None:
+                    return warnings
+                return set()
+
+            safe_message, binding = render_natural(natural_config, result, input_value=safe_input, system_value=safe_system,
+                length=length, secrets=safe_secrets, rule=_rule_key(result.rule_id), seen=warning_set(), forced=natural_origin)
+            output._natural_presentation = binding
+            display_message = safe_message
+            return safe_message, display_message
+        if catalog is not None and automatic:
+            key = _rule_key(result.rule_id)
+            template = catalog.message(locale, key)
+            builtin = template == I18nCatalog.builtin().message(locale, key)
+            values = {"location": result.location.native_path, "system": safe_system, "input": safe_input, "input_len": length}
+            safe_message = _render(template, values, safe_secrets, builtin)
+            values.update(system=display_system, input=display_input)
+            display_message = _render(template, values, display_secrets, builtin)
+            return safe_message, display_message
         # A previously unbound/plain diagnostic can acquire a stricter actual
         # request-owner policy. Cached safe text is not an authority to bypass it.
-        safe_message = _scrub(previous.safe_message if same_message else result.message, safe_secrets)
-        display_message = _scrub(result.message, display_secrets) if allow else safe_message
+        def previous_message():
+            if same_message:
+                return previous.safe_message
+            return result.message
+
+        safe_message = _scrub(previous_message(), safe_secrets)
+        def resolve_display_message():
+            if allow:
+                return _scrub(result.message, display_secrets)
+            return safe_message
+
+        display_message = resolve_display_message()
+        return safe_message, display_message
+
+    safe_message, display_message = render_messages()
     output.input_value, output.system_value, output.message = display_input, display_system, display_message
     output._presentation = _Presentation(_signature(display_input), _signature(display_system), _signature(display_message),
                                          _raw(safe_input), _raw(safe_system), safe_message, length, masked, credential, automatic)

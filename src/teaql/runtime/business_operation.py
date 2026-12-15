@@ -106,54 +106,64 @@ class BusinessOperation:
             guard = {'active': True}
             token = context._graph_save_guard.set(guard)
             try:
-                stored = await transaction.lookup_business_result(scope, self.name, key)
-                if stored is not None:
-                    if stored["fingerprint"] != fingerprint:
-                        raise BusinessOperationError("IDEMPOTENCY_CONFLICT", "same key has different business parameters or operation version")
-                    # A replay has no writes. End its read transaction before return.
-                    replay = json.loads(stored["result"])
-                    await transaction.rollback(session.context)
-                    return replay
-                before = await self.prepare(session.context, params)
-                result = await self.handler(session.context, params)
-                session.require_active()
-                if session.failed:
-                    raise BusinessOperationError("OPERATION_ROLLBACK_ONLY", "a participating graph failed; the operation cannot commit")
-                if await self.validate(session.context, params, before, result) is not True:
-                    raise BusinessOperationError("OPERATION_INVARIANT_FAILED", "registered business postconditions rejected the operation")
-                session.require_active()
-                if session.failed:
-                    raise BusinessOperationError("OPERATION_ROLLBACK_ONLY", "validation cannot hide a failed graph")
-                encoded = _json(result)
-                await transaction.store_business_result(scope, self.name, key, fingerprint, encoded,
-                                                       context.user_identifier())
                 try:
-                    await transaction.commit(session.context)
+                    stored = await transaction.lookup_business_result(scope, self.name, key)
+                    if stored is not None:
+                        if stored["fingerprint"] != fingerprint:
+                            raise BusinessOperationError("IDEMPOTENCY_CONFLICT", "same key has different business parameters or operation version")
+                        # A replay has no writes. End its read transaction before return.
+                        replay = json.loads(stored["result"])
+                        await transaction.rollback(session.context)
+                        return replay
+                    before = await self.prepare(session.context, params)
+                    result = await self.handler(session.context, params)
+                    session.require_active()
+                    if session.failed:
+                        raise BusinessOperationError("OPERATION_ROLLBACK_ONLY", "a participating graph failed; the operation cannot commit")
+                    if await self.validate(session.context, params, before, result) is not True:
+                        raise BusinessOperationError("OPERATION_INVARIANT_FAILED", "registered business postconditions rejected the operation")
+                    session.require_active()
+                    if session.failed:
+                        raise BusinessOperationError("OPERATION_ROLLBACK_ONLY", "validation cannot hide a failed graph")
+                    encoded = _json(result)
+                    await transaction.store_business_result(scope, self.name, key, fingerprint, encoded,
+                                                           context.user_identifier())
+                    try:
+                        await transaction.commit(session.context)
+                    except BaseException as error:
+                        # A provider exception does not prove COMMIT did not happen.
+                        raise BusinessOperationCommitUnknown() from error
                 except BaseException as error:
-                    # A provider exception does not prove COMMIT did not happen.
-                    raise BusinessOperationCommitUnknown() from error
-            except BaseException as error:
-                rollback_failed = False
-                recovery_failures = []
-                try:
-                    await transaction.rollback(session.context)
-                except BaseException:
-                    rollback_failed = True
-                for graph in reversed(session.graphs):
-                    recovery_failures.extend(await graph.rolled_back())
-                if isinstance(error, BusinessOperationError) and error.outcome != "unknown":
-                    error.outcome = "unknown" if rollback_failed else "rolled_back"
-                if isinstance(error, BusinessOperationError):
-                    error.state_recovery_failures = tuple(recovery_failures)
-                if isinstance(error, Exception) and not isinstance(error, BusinessOperationError):
-                    failure = BusinessOperationError(
-                        "OPERATION_EXECUTION_FAILED", str(error),
-                        outcome="unknown" if rollback_failed else "rolled_back",
-                    )
-                    failure.state_recovery_failures = tuple(recovery_failures)
-                    raise failure from error
-                raise
-            else:
+                    rollback_failed = False
+                    recovery_failures = []
+                    try:
+                        await transaction.rollback(session.context)
+                    except BaseException:
+                        rollback_failed = True
+                    for graph in reversed(session.graphs):
+                        recovery_failures.extend(await graph.rolled_back())
+                    if isinstance(error, BusinessOperationError) and error.outcome != "unknown":
+                        def resolve_outcome():
+                            if rollback_failed:
+                                return 'unknown'
+                            return 'rolled_back'
+
+                        error.outcome = resolve_outcome()
+                    if isinstance(error, BusinessOperationError):
+                        error.state_recovery_failures = tuple(recovery_failures)
+                    if isinstance(error, Exception) and not isinstance(error, BusinessOperationError):
+                        def rollback_status():
+                            if rollback_failed:
+                                return 'unknown'
+                            return 'rolled_back'
+
+                        failure = BusinessOperationError(
+                            "OPERATION_EXECUTION_FAILED", str(error),
+                            outcome=rollback_status(),
+                        )
+                        failure.state_recovery_failures = tuple(recovery_failures)
+                        raise failure from error
+                    raise
                 failures = []
                 for graph in session.graphs:
                     try:
