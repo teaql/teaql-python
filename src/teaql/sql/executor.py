@@ -591,6 +591,7 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                         break
         if not entity_desc:
             raise CompileError(SqlCompileError(f"unknown entity: {request.query.entity}"))
+        self._validate_stats_from(request.query, entity_desc)
         self._resolve_subquery_entities(request.query.filter_expr)
             
         try:
@@ -954,6 +955,43 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 relation_scope.failure(error)
                 raise
 
+    def _validate_stats_from(self, query, parent):
+        for item in query.relation_aggregates:
+            if not item.stats_from:
+                continue
+            relation = parent.relation_by_name(item.relation_name)
+            if not relation or not relation.is_many or relation.target_entity != item.query.entity:
+                raise ValueError("stats_from requires a matching reverse collection")
+            if query.aggregates or query.group_by_items or query.object_group_bys:
+                raise ValueError("stats_from requires parent entities")
+            if (parent.property_by_name(item.alias) or parent.relation_by_name(item.alias)
+                    or any(p.column_name_val == item.alias for p in parent.properties)
+                    or any(a.alias == item.alias for a in query.expr_projection)
+                    or any(p.property_name == item.alias for p in query.raw_projections + query.dynamic_properties)
+                    or any(a is not item and a.alias == item.alias for a in query.relation_aggregates)):
+                raise ValueError("stats_from alias conflicts with a parent field or projection")
+            groups = item.stats_groups()
+            child = self.schema_provider.get_entity(relation.target_entity)
+            fields = set(groups) | {relation.foreign_key}
+            if child is None or any(child.property_by_name(field) is None for field in fields):
+                raise ValueError("unknown stats_from child entity or field")
+            columns = {child.property_by_name(field).column_name_val for field in fields}
+            if any(a.alias in fields or a.alias in columns for a in item.query.aggregates):
+                raise ValueError("stats_from measure alias conflicts with a grouped column")
+
+    @staticmethod
+    def _attach_stats_rows(parents, rows, item, relation, descriptor):
+        # The database has already grouped the rows. Only attach them to their owners.
+        columns = {descriptor.property_by_name(field).column_name_val: alias
+                   for field, alias in item.stats_groups().items()}
+        buckets = {}
+        for row in rows:
+            values = {alias: row[column] for column, alias in columns.items()}
+            values.update((a.alias, row[a.alias]) for a in item.query.aggregates)
+            buckets.setdefault(row[relation.foreign_key], []).append(values)
+        for parent in parents:
+            parent[item.alias] = buckets.get(parent.get(relation.local_key), [])
+
     async def _enhance_relation_aggregates(self, context, parents: List[Dict[str, Any]], request: QueryRequest,
                                           intent_source=None) -> None:
         query = request.query
@@ -975,8 +1013,9 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
             child_query.entity = relation.target_entity
             child_query.projection = []
             child_query.expr_projection = []
-            child_query.order_by_items = []
-            child_query.slice = None
+            if not aggregate.stats_from:
+                child_query.order_by_items = []
+                child_query.slice = None
             child_query.relations = []
             child_query.relation_aggregates = []
             if not child_query.aggregates:
@@ -984,6 +1023,12 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                     AggregateFunction.Count, "id", aggregate.alias)]
             if relation.foreign_key not in child_query.group_by_items:
                 child_query.group_by_items.append(relation.foreign_key)
+            if aggregate.stats_from:
+                for field in child_query.group_by_items:
+                    if not any(order.field_name == field for order in child_query.order_by_items):
+                        child_query.order_asc(field)
+                if child_query.slice is not None:
+                    child_query.partition_by_field(relation.foreign_key)
             values = Value.List([Value.from_any(value) for value in parent_ids])
             child_query.and_filter(BinaryExpr(
                 ColumnExpr(relation.foreign_key), BinaryOp.In, ValueExpr(values)))
@@ -998,6 +1043,9 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
                 for row in rows:
                     if foreign_property.column_name_val in row:
                         row[relation.foreign_key] = row[foreign_property.column_name_val]
+            if aggregate.stats_from and not aggregate.single_result:
+                self._attach_stats_rows(parents, rows, aggregate, relation, child_desc)
+                continue
             buckets = {row[relation.foreign_key]: row for row in rows
                        if relation.foreign_key in row}
             for parent in parents:
@@ -1023,7 +1071,7 @@ class SqlDataServiceExecutor(QueryExecutor, MutationExecutor):
     def _attach_empty_relation_aggregate(self, parents, aggregate, query):
         value = self._empty_aggregate_value(query) if aggregate.single_result else {}
         for parent in parents:
-            parent[aggregate.alias] = value
+            parent[aggregate.alias] = [] if aggregate.stats_from and not aggregate.single_result else value
 
     async def mutate(self, context: 'UserContext', request: MutationRequest) -> MutationResult:
         request.validate()

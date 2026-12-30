@@ -92,6 +92,33 @@ class RelationAggregate:
     query: 'SelectQuery'
     single_result: bool = True
     operation: Optional[QueryOperation] = None
+    stats_from: bool = False
+
+    def stats_groups(self) -> Dict[str, str]:
+        """Return storage field to output name without changing the child request."""
+        child = self.query
+        if (child.relations or child.relation_aggregates or child.object_group_bys or child.facets
+                or child.raw_sql or child.raw_projections or child.dynamic_properties or child.child_enhancements
+                or child.partition_by is not None or child.id_set_pagination or child.stream_config):
+            raise ValueError("stats_from requires a flat child aggregate query")
+        if self.single_result and (child.group_by_items or len(child.aggregates) != 1):
+            raise ValueError("scalar stats_from requires one ungrouped measure")
+        groups = {field: field for field in child.group_by_items}
+        if len(groups) != len(child.group_by_items):
+            raise ValueError("duplicate stats_from group")
+        projected = set()
+        for item in child.expr_projection:
+            if not isinstance(item.expr, ColumnExpr) or item.expr.name not in groups:
+                raise ValueError("stats_from accepts only group aliases and measures")
+            if item.expr.name in projected:
+                raise ValueError("duplicate stats_from group alias")
+            projected.add(item.expr.name)
+            groups[item.expr.name] = item.alias
+        aliases = [*groups.values(), *(a.alias for a in child.aggregates)]
+        if (any(not isinstance(a, str) or not a.strip() or a.startswith("__teaql_") for a in aliases)
+                or len(set(aliases)) != len(aliases)):
+            raise ValueError("invalid or duplicate stats_from output alias")
+        return groups
 
 
 @dataclass
@@ -509,6 +536,24 @@ class SelectQuery:
     def facet_by(self, name: str, relation_name: str, query: 'SelectQuery',
                  include_all_facets: bool = True, operation: Optional[QueryOperation] = None) -> 'SelectQuery':
         self.facets.append(FacetRequest(name, relation_name, query, include_all_facets, operation))
+        return self
+
+    def stats_from(self, relation: str, alias: str, child: 'SelectQuery',
+                   single_result: bool = False, operation: Optional[QueryOperation] = None) -> 'SelectQuery':
+        """Snapshot an independent statistics request over a reverse collection."""
+        if not isinstance(child, SelectQuery):
+            raise TypeError("stats_from requires a child query")
+        if not isinstance(single_result, bool):
+            raise TypeError("stats_from single_result must be a boolean")
+        if (not isinstance(alias, str) or not alias.strip() or alias.startswith("_")
+                or any(a.alias == alias for a in self.relation_aggregates)):
+            raise ValueError("invalid or duplicate stats_from alias")
+        query = deepcopy(child)
+        if not query.aggregates:
+            query.count_field("id", alias)
+        aggregate = RelationAggregate(relation, alias, query, single_result, operation, stats_from=True)
+        aggregate.stats_groups()
+        self.relation_aggregates.append(aggregate)
         return self
 
     def relation(self, name: str) -> 'SelectQuery':

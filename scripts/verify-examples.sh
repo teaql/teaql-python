@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-expected=(business-clock business-id business-operation conformance context-derived expression-profiles facet-trace fix-e-alignment internal-id mutation-policy natural-messages object-storage opaque-entity-reference order-line-editor order-management query-policy scalar-type-probe school-management supplier-onboarding-i18n task_board trace-chain typed-extension-spi)
+expected=(business-clock business-id business-operation conformance context-derived expression-profiles facet-trace fix-e-alignment internal-id mutation-policy natural-messages object-storage opaque-entity-reference order-line-editor order-management query-policy retail-stats-from scalar-type-probe school-management supplier-onboarding-i18n task_board trace-chain typed-extension-spi)
 mapfile -t actual < <(find "$repo/examples" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
 if [[ "${actual[*]}" != "${expected[*]}" ]]; then
   echo "example inventory changed; update scripts/verify-examples.sh: ${actual[*]}" >&2
@@ -33,6 +33,7 @@ if rg -l 'include\s*=.*teaql\*' "$repo/examples" --glob pyproject.toml >/dev/nul
 fi
 
 bash "$repo/examples/object-storage/verify.sh"
+bash "$repo/examples/retail-stats-from/verify.sh"
 TEAQL_FREIGHT_QUOTE_EVIDENCE_DIR="$evidence_directory/freight-quotes" \
   bash "$repo/examples/scalar-type-probe/verify-freight-quotes.sh"
 python "$repo/examples/fix-e-alignment/verify-local.py"

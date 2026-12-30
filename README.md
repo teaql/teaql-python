@@ -11,6 +11,7 @@ without adding logging statements to every business method.
 
 [Try with your coding agent](#try-it-with-your-coding-agent) ·
 [Run the local example](#run-the-local-example) ·
+[Explore retail statistics](examples/retail-stats-from/) ·
 [See automatic logs](#automatic-logs-without-handwritten-logging-code)
 
 ## Why this is an AI native library
